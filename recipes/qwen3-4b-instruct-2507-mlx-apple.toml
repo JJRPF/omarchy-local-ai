@@ -1,0 +1,31 @@
+# Qwen3 4B Instruct 2507 in MLX's 4-bit format, on omarchy-mlx for Apple Silicon: a small,
+# fast chat model for Macs with 16 GB or more, which leaves room beside it for an image model.
+name = "Qwen3 4B Instruct 2507"
+runtime = "mlx-apple"
+vendor = "qwen"
+architecture = "dense"
+
+[[hardware]]
+gpu = "apple-g14x"
+ram_class = 32
+measured = "measurements/qwen3-4b-instruct-2507-mlx-apple-g14x-32.toml"
+
+[[artifacts]]
+repo = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
+revision = "50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b"
+license = "apache-2.0"
+files = ["added_tokens.json", "chat_template.jinja", "config.json", "generation_config.json", "merges.txt", "model.safetensors", "model.safetensors.index.json", "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json", "vocab.json"]
+dest = "qwen3-4b"
+model = "."
+
+# Kept short on purpose: MLX's Vulkan attention isn't fused, so prefill slows and memory
+# grows with depth; a 30K-token prompt on the 4B took a 32 GB Mac out of memory.
+[[variant]]
+ctx = 8192
+peak_ram_gib = 5
+peak_gpu_gib = 4
+
+[sampling]
+temperature = 0.7
+top_p = 0.8
+top_k = 20

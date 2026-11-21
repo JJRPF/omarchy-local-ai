@@ -1,0 +1,27 @@
+# omarchy-mlx's OpenAI-compatible server (mlx-lm on MLX's Vulkan backend), for text models on
+# Apple Silicon under Asahi, built by Omacom from images/mlx-apple from joshuaswarren/omarchy-mlx
+# with the Honeykrisp ICD from joshuaswarren/mesa-1 (cooperative matrices and the G14X barrier
+# fixes) kept private to the image, Fedora's stock Honeykrisp beside it as the fallback. Vulkan
+# on the render node only. The key comes from MLX_API_KEY and covers every route but /health,
+# which says only whether the model has loaded. It never fetches: HF_HUB_OFFLINE is set in the image.
+image = "ghcr.io/omacom/omarchy-local-ai/mlx-apple@sha256:dadf450fa401388aa0c6626ad5a96a6cb9e747d00224bf0f488003edd9ef27b1"
+tier = "third-party"
+review = "reviews/mlx-apple-dadf450fa401.toml"
+port = 8080
+command = ["omarchy-mlx-server", "--host", "0.0.0.0", "--port", "8080"]
+# Healthy once the model has loaded: /health answers 503 until then.
+health = { probe = ["curl", "-fsS", "--max-time", "4", "http://127.0.0.1:8080/health"] }
+# It writes only its Vulkan and Python caches, under /tmp.
+run = { devices = ["render"], group_add = "keep-groups", tmpfs = "/tmp" }
+# Its image carries Honeykrisp, Mesa's Vulkan driver for Apple's AGX GPUs.
+gpus = ["apple"]
+reserved = ["--host", "--port", "MLX_API_KEY", "HF_TOKEN", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "VK_DRIVER_FILES", "VK_ICD_FILENAMES"]
+
+[inputs]
+model = { arg = "--model" }
+ctx = { arg = "--ctx-size" }
+alias = { arg = "--alias" }
+key = { env = "MLX_API_KEY" }
+temperature = { arg = "--temp" }
+top_p = { arg = "--top-p" }
+top_k = { arg = "--top-k" }

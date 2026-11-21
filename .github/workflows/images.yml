@@ -50,12 +50,15 @@ jobs:
             [llamacpp]=ubuntu-latest [sdcpp]=ubuntu-latest [acestep]=ubuntu-latest
             [sdcpp-cuda]=ubuntu-24.04-arm [acestep-cuda]=ubuntu-24.04-arm [tensorfold]=ubuntu-24.04-arm
             [tensorfold-dsv41]=ubuntu-24.04-arm [tensorfold-glm53]=ubuntu-24.04-arm [tensorfold-nemotron-bolt]=ubuntu-24.04-arm
+            [mlx-apple]=ubuntu-24.04-arm [sdcpp-apple]=ubuntu-24.04-arm [acestep-apple]=ubuntu-24.04-arm
           )
           declare -A check=(
             [llamacpp]="llama-server --version" [sdcpp]="command -v sd-server" [acestep]="command -v ace-server"
             [sdcpp-cuda]="command -v sd-server" [acestep-cuda]="command -v ace-server" [tensorfold]="command -v tensorfold-native"
             [tensorfold-dsv41]="command -v tensorfold-native" [tensorfold-glm53]="command -v tensorfold-native"
             [tensorfold-nemotron-bolt]="command -v tensorfold-native"
+            [mlx-apple]="omarchy-mlx-server --help >/dev/null && /usr/lib/omarchy-mlx/venv/bin/python -c 'import importlib.metadata, mlx.core, mlx_omarchy_serve; from mlx_omarchy_serve import _mlxlm_server as s; s.check_build_stamp(); assert importlib.metadata.version(\"mlx-lm\") in s.SUPPORTED_MLXLM_VERSIONS'"
+            [sdcpp-apple]="command -v sd-server" [acestep-apple]="command -v ace-server"
           )
           all=$(ls images)
           case $EVENT in
@@ -175,6 +178,19 @@ jobs:
         env:
           TAG: ${{ steps.name.outputs.tag }}
         run: podman run --rm --network none --entrypoint ls "$TAG" /usr/share/vulkan/icd.d/radeon_icd.json /usr/share/vulkan/icd.d/intel_icd.json
+
+      # The Apple Silicon images run on Asahi/Aurora's Honeykrisp Vulkan driver.
+      - name: Check the image carries Mesa's Apple Honeykrisp driver
+        if: matrix.name == 'sdcpp-apple' || matrix.name == 'acestep-apple'
+        env:
+          TAG: ${{ steps.name.outputs.tag }}
+        run: podman run --rm --network none --entrypoint ls "$TAG" /usr/share/vulkan/icd.d/asahi_icd.aarch64.json
+
+      - name: Check the image carries the packaged Honeykrisp ICD and fallback driver
+        if: matrix.name == 'mlx-apple'
+        env:
+          TAG: ${{ steps.name.outputs.tag }}
+        run: podman run --rm --network none --entrypoint ls "$TAG" /usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json /usr/lib/omarchy-mlx/vulkan/libvulkan_asahi.so /usr/lib/omarchy-mlx/vulkan/mesa-git-sha /usr/share/vulkan/icd.d/asahi_icd.aarch64.json
 
       - name: Publish
         if: github.event_name != 'pull_request'

@@ -1,0 +1,31 @@
+# Qwen3.8 27B in MLX's 4-bit format, text only, on omarchy-mlx for Apple Silicon. At 15 GiB of
+# weights it is the largest strong model that leaves a 32 GB Mac room for its context.
+name = "Qwen3.8 27B"
+runtime = "mlx-apple"
+vendor = "qwen"
+architecture = "dense"
+
+[[hardware]]
+gpu = "apple-g14x"
+ram_class = 32
+measured = "measurements/qwen3.8-27b-mlx-apple-g14x-32.toml"
+
+[[artifacts]]
+repo = "mlx-community/Qwen3.8-27B-4bit"
+revision = "b935172e4bb5dcd0543774a34748fb92422e3027"
+license = "apache-2.0"
+files = ["chat_template.jinja", "config.json", "generation_config.json", "model-00001-of-00003.safetensors", "model-00002-of-00003.safetensors", "model-00003-of-00003.safetensors", "model.safetensors.index.json", "tokenizer.json", "tokenizer_config.json", "vocab.json"]
+dest = "qwen3.8-27b"
+model = "."
+
+# Kept short on purpose: MLX's Vulkan attention isn't fused, so prefill slows and memory
+# grows with depth; a 30K-token prompt on the 4B took a 32 GB Mac out of memory.
+[[variant]]
+ctx = 16384
+peak_ram_gib = 19
+peak_gpu_gib = 18
+
+[sampling]
+temperature = 1.0
+top_p = 0.95
+top_k = 20

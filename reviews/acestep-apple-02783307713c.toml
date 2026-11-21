@@ -1,0 +1,13 @@
+image = "ghcr.io/omacom/omarchy-local-ai/acestep-apple@sha256:02783307713cfcaa835b3d73ac15192bfd803c24e5ff86a4b0d46867de0c8cbb"
+publisher = "Omacom (built from images/acestep-apple by this repository's workflow: ServeurpersoCom/acestep.cpp 973517be with the patch of images/acestep)"
+reviewer = "Claude Code"
+date = "2026-11-21"
+version = "acestep.cpp 973517be024ff8b6bbd50e0adc9e308ab2ed71b3 + patch 0001 (API key from ACE_API_KEY or --api-key-file)"
+source = "open (MIT), https://github.com/ServeurpersoCom/acestep.cpp; image recipe images/acestep-apple"
+license_url = "https://raw.githubusercontent.com/ServeurpersoCom/acestep.cpp/973517be024ff8b6bbd50e0adc9e308ab2ed71b3/LICENSE"
+license_sha256 = "43e5610846745c687f675badd848d769c8af0a671604efe45cb1466517fd3ddb"
+checked = [
+  "license: as reviews/acestep-93d2296c887c.toml (same commit and patch); the texts ship in /usr/share/licenses/acestep.cpp",
+  "build: images/acestep-apple's Containerfile builds ServeurpersoCom/acestep.cpp at 973517be with its patch on docker.io/library/fedora@sha256:4388ba9b8c96a9c1af4026220ac17ea7a577c1352cc8855409e4615b9f1843f9 (Fedora 44 arm64, GGML_NATIVE off), with mesa-vulkan-drivers 26.2.7 (Honeykrisp): Vulkan only",
+  "behavior: finds the language model, diffusion transformer, text encoder and VAE in the folder given as --models, loads each only while a song needs it and frees it after; the image carries no model weights",
+]

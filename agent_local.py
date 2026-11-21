@@ -78,7 +78,7 @@ if ! log=$(limine-mkinitcpio 2>&1) || grep -q 'mkinitcpio failed for kernel' <<<
   exit 1
 fi
 """
-RAM_CLASSES = (32, 64, 96, 128, 192, 256, 512)
+RAM_CLASSES = (16, 24, 32, 36, 48, 64, 96, 128, 192, 256, 512)
 STANDARD_INPUTS = ("model", "draft", "text_encoder", "vae", "audio_vae", "lora", "ctx", "alias", "key", "temperature", "top_p", "top_k")
 # The files a recipe's artifacts can name, each reaching the server through the runtime input of
 # the same name: the model, and a draft for speculative decoding (text) or the text encoder and
@@ -96,7 +96,22 @@ GFX_FAMILIES = {"gfx1151": "amd-strix-halo", "gfx1150": "amd-strix-point"}
 # named by PCI device id keep that name; any other is intel-xe-<device id>.
 INTEL_FAMILIES = {"0xb080": "intel-arc-b390"}
 # What a runtime's `gpus` may name besides a GPU class: every GPU of a vendor.
-VENDORS = ("amd", "intel", "nvidia")
+VENDORS = ("amd", "apple", "intel", "nvidia")
+# Apple Silicon's GPU on Asahi Linux: unified memory with no VRAM of its own, driven through
+# Vulkan on the render node. Its generation names the family (g13x is M1 Pro/Max/Ultra, g14x
+# is M2 Pro/Max/Ultra), since each generation's GPU differs in throughput the way AMD's families
+# do. The render node's driver is `asahi` on most kernels and `aurora` on older Aurora kernels;
+# the display engine beside it is `apple-drm` and owns no render node.
+APPLE_GPU_DRIVERS = ("asahi", "aurora")
+# Per-process AGX GPU virtual-address ceiling (~64 GiB; matches omarchy-mlx).
+APPLE_GPU_VA_LIMIT_GIB = 62.0
+# On a Mac the GPU's buffers are unevictable shared memory charged to the model's cgroup: the
+# kernel can reclaim none of it, so a server that outgrows its measured peak takes the desktop
+# down with it. Each Apple model unit is held to its variant's peak plus this share and margin,
+# and Honeykrisp's heap to the same, so an allocation past it fails in the server, and the worst
+# case is the cgroup's own OOM kill of the model alone.
+APPLE_MEMORY_HEADROOM = 1.25
+APPLE_MEMORY_MARGIN_GIB = 2
 # Mesa lets its Intel driver address three quarters of RAM, and the kernel's ttm.pages_limit
 # (half of RAM unless raised) caps what the driver may map of it.
 INTEL_MEMORY_SHARE = 0.75
@@ -315,6 +330,78 @@ def intel_gpus(ram_gib, drm_root="/sys/class/drm"):
   return gpus
 
 
+def _kv_lines(path):
+  """The KEY=VALUE lines of a sysfs attribute such as a device's uevent."""
+  values = {}
+  for line in _read(path).splitlines():
+    key, sep, value = line.partition("=")
+    if sep and key:
+      values[key] = value
+  return values
+
+
+def apple_gpus(ram_gib, drm_root="/sys/class/drm"):
+  """Apple Silicon GPUs under Asahi, whose render node is driven through Vulkan.
+
+  Honeykrisp sizes its Vulkan heap at half of RAM by default, which strands half of memory on
+  32 GB+ Macs. Setting HK_SYSMEM raises the per-process heap up to RAM minus RESERVE_GIB,
+  clamped to the ~64 GiB per-process GPU VA limit and the kernel's gpu_memory client_limit.
+  """
+  gpus = []
+  try:
+    entries = sorted(os.listdir(drm_root))
+  except OSError:
+    return gpus
+  for entry in entries:
+    if not re.fullmatch(r"renderD\d+", entry):
+      continue
+    device = os.path.join(drm_root, entry, "device")
+    props = _kv_lines(os.path.join(device, "uevent"))
+    if props.get("DRIVER") not in APPLE_GPU_DRIVERS:
+      continue
+    compatible = [props.get(f"OF_COMPATIBLE_{index}", "") for index in range(int(props.get("OF_COMPATIBLE_N", "0") or 0))]
+    # "apple,agx-g14x" is the GPU generation shared by one SoC family (M2 Pro/Max/Ultra);
+    # "apple,agx-t6020" names the one SoC, so the generation is preferred for the family.
+    suffixes = [name.split(",", 1)[1][4:] for name in compatible if name.startswith("apple,agx-")]
+    generation = next((suffix for suffix in suffixes if re.fullmatch(r"g\d+[a-z]?", suffix)), suffixes[0] if suffixes else "")
+    stock_gib = ram_gib / 2
+    heap_gib = min(max(stock_gib, ram_gib - RESERVE_GIB), APPLE_GPU_VA_LIMIT_GIB)
+    gpu_mem_path = os.path.join(device, "gpu_memory")
+    if os.path.isfile(gpu_mem_path):
+      client_limit = int(_kv_file(gpu_mem_path).get("client_limit", "0") or 0)
+      if client_limit > 0:
+        heap_gib = min(heap_gib, gib(client_limit))
+    heap_bytes = (int(heap_gib * 2**30) // 2**20) * 2**20
+    gpu = {
+      "vendor": "apple",
+      "family": f"apple-{generation}" if generation else "apple-agx",
+      "gfx": generation,
+      "render_node": f"/dev/dri/{entry}",
+      "vram_gib": 0,
+      "gtt_gib": 0,
+      "unified": True,
+      "memory_gib": round(gib(heap_bytes), 2),
+      "sysfs": "",
+      "gpu_memory_sysfs": gpu_mem_path if os.path.isfile(gpu_mem_path) else "",
+    }
+    stock_bytes = (int(stock_gib * 2**30) // 2**20) * 2**20
+    if heap_bytes != stock_bytes:
+      gpu["hk_sysmem_bytes"] = heap_bytes
+    gpus.append(gpu)
+  return gpus
+
+
+def apple_memory_max_bytes(variant, gpu):
+  """The memory an Apple model unit may hold: its variant's measured peak with headroom, never
+  more than the heap its GPU may address (RAM less the desktop's reserve). None off Apple."""
+  if gpu.get("vendor") != "apple":
+    return None
+  peak = max(float(variant.get("peak_ram_gib") or 0), float(variant.get("peak_gpu_gib") or 0))
+  limit_gib = peak * APPLE_MEMORY_HEADROOM + APPLE_MEMORY_MARGIN_GIB
+  heap_gib = float(gpu.get("memory_gib") or limit_gib)
+  return int(min(limit_gib, heap_gib) * 2**30) // 2**20 * 2**20
+
+
 def gpu_memory_ceiling_gib(gpu, ram_gib):
   """The most memory this GPU can be given to address: a unified AMD GPU's cap can rise to all of
   RAM but the desktop's reserve, any other GPU has what it has."""
@@ -334,6 +421,8 @@ def pending_pages_limit():
 
 def gpu_memory_pending(variant, gpu):
   """Whether a raised cap waits for the next boot, and covers the variant once it applies."""
+  if gpu["vendor"] != "amd":
+    return False
   pending = pending_pages_limit()
   current = int(_read(TTM_PAGES_LIMIT, "0") or 0)
   return pending > current and gib(pending * os.sysconf("SC_PAGE_SIZE")) + gpu.get("vram_gib", 0) >= variant["peak_gpu_gib"]
@@ -390,6 +479,7 @@ def machine_profile():
   for gpu in gpus:
     gpu["max_memory_gib"] = gpu_memory_ceiling_gib(gpu, ram)
   gpus += intel_gpus(ram)
+  gpus += apple_gpus(ram)
   if platform in NVIDIA_UNIFIED_FAMILIES:
     gpus.append({"vendor": "nvidia", "family": NVIDIA_UNIFIED_FAMILIES[platform], "render_node": "", "vram_gib": 0, "gtt_gib": 0, "unified": True, "memory_gib": round(ram, 2), "sysfs": ""})
   profile = {"platform": platform, "ram_gib": round(ram, 2), "ram_class": ram_class(ram), "gpus": gpus}
@@ -672,7 +762,7 @@ def validate_runtime(rid, runtime, root=None):
         except tomllib.TOMLDecodeError as error:
           errors.append(f"{where}.review: {error}")
   # The GPUs its image works on, each a vendor or a GPU class, and only what its devices reach:
-  # an NVIDIA GPU through CDI, an AMD or Intel one through the render node.
+  # an NVIDIA GPU through CDI, an AMD, Intel or Apple one through the render node.
   gpus = runtime.get("gpus")
   devices = runtime.get("run", {}).get("devices", []) if isinstance(runtime.get("run"), dict) else []
   if not isinstance(gpus, list) or not gpus or not all(isinstance(g, str) and (g in VENDORS or any(g.startswith(f"{v}-") for v in VENDORS)) for g in gpus):
@@ -680,7 +770,7 @@ def validate_runtime(rid, runtime, root=None):
   else:
     for entry in gpus:
       vendor = entry.split("-")[0]
-      if (vendor == "nvidia") != ("cdi-nvidia" in devices) or (vendor != "nvidia" and "render" not in devices) or (vendor == "intel" and "kfd" in devices):
+      if (vendor == "nvidia") != ("cdi-nvidia" in devices) or (vendor != "nvidia" and "render" not in devices) or (vendor in ("intel", "apple") and "kfd" in devices):
         errors.append(f"{where}.gpus: {entry} can't be reached through devices {devices}")
   port = runtime.get("port")
   if not isinstance(port, int) or not 1 <= port <= 65535:
@@ -1788,6 +1878,10 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
   # A paired unit mounts its own.
   if run.get("tmpfs") == "/tmp" and not pair:
     lines.append("Tmpfs=/tmp")
+  env = dict(env)
+  memory_max = apple_memory_max_bytes(variant, gpu)
+  if memory_max and "HK_SYSMEM" not in env:
+    env["HK_SYSMEM"] = str(memory_max)
   for name, value in sorted(env.items()):
     lines.append(f"Environment={_quote(f'{name}={value}')}")
   lines += ["ReadOnly=true", "DropCapability=all", "NoNewPrivileges=true"]
@@ -1819,6 +1913,15 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
     "Restart=on-failure",
     "RestartSec=10s",
   ]
+  if memory_max:
+    # The kernel OOM-kills inside this cgroup before the desktop runs out, and a model it killed
+    # (SIGKILL, 137) stays down rather than restarting into the same request.
+    lines += [
+      f"MemoryMax={memory_max}",
+      "MemorySwapMax=0",
+      "OOMPolicy=stop",
+      "RestartPreventExitStatus=137 SIGKILL",
+    ]
   if pair:
     # Rank 1 starts on the peer first and stops with this unit, however it ends; the start also
     # writes this unit's environment file, the link as it is now.
@@ -2230,6 +2333,13 @@ def free_memory(gpu):
     gpu_free = gpu["memory_gib"] - gib(used)
   elif gpu["vendor"] == "intel":
     gpu_free = gpu["memory_gib"] - gib(mem.get("GPUActive", 0))
+  elif gpu["vendor"] == "apple":
+    if gpu.get("gpu_memory_sysfs"):
+      gm = _kv_file(gpu["gpu_memory_sysfs"])
+      used = int(gm.get("user_committed", "0") or 0) + int(gm.get("kernel_resident", "0") or 0)
+      gpu_free = min(available, max(0.0, gpu["memory_gib"] - gib(used)))
+    else:
+      gpu_free = min(available, gpu["memory_gib"])
   return available, gpu_free
 
 

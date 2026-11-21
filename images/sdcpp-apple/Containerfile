@@ -1,0 +1,43 @@
+# stable-diffusion.cpp's sd-server, built with Vulkan for Apple Silicon
+# (Asahi/Aurora Honeykrisp on Fedora 44 ARM64), as omarchy-local-ai runs it.
+# Built from leejet/stable-diffusion.cpp at the pinned commit with the same
+# patches as images/sdcpp: an API key (--api-key-file, SD_API_KEY) and a clean
+# stop on SIGINT and SIGTERM. Fedora 44 carries Mesa 26.2+ Honeykrisp.
+
+ARG BASE=docker.io/library/fedora@sha256:4388ba9b8c96a9c1af4026220ac17ea7a577c1352cc8855409e4615b9f1843f9
+
+FROM ${BASE} AS build
+RUN dnf install -y --setopt=install_weak_deps=False \
+      gcc gcc-c++ make cmake git vulkan-headers vulkan-loader-devel glslc spirv-headers-devel
+ARG COMMIT=532d2c15c430a785a712b2d94281f04e733008a4
+RUN git clone https://github.com/leejet/stable-diffusion.cpp /src \
+ && git -C /src checkout --quiet "$COMMIT" \
+ && git -C /src submodule update --quiet --init --recursive
+COPY patches/ /patches/
+RUN git -C /src apply /patches/*.patch \
+ && cmake -S /src -B /build -DSD_VULKAN=ON -DGGML_NATIVE=OFF -DCMAKE_BUILD_TYPE=Release \
+ && cmake --build /build --target sd-server -j"$(nproc)"
+# The licenses of stable-diffusion.cpp, ggml and the third-party code built in.
+RUN mkdir -p /licenses \
+ && cd /src \
+ && find . -path ./thirdparty/cutlass -prune -o -path ./src/core/cuda -prune -o \
+      -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \) -print \
+    | while read -r file; do install -Dm644 "$file" "/licenses/${file#./}"; done
+
+FROM ${BASE}
+# The Vulkan loader, Mesa's Honeykrisp driver, and libgomp for ggml's CPU side;
+# curl is included in the Fedora base image for the health probe.
+RUN dnf install -y --setopt=install_weak_deps=False \
+      vulkan-loader mesa-vulkan-drivers libgomp \
+ && dnf clean all
+COPY --from=build /build/bin/sd-server /usr/bin/sd-server
+COPY --from=build /licenses /usr/share/licenses/stable-diffusion.cpp
+COPY patches/ /usr/share/doc/stable-diffusion.cpp/patches/
+# Force Honeykrisp instead of llvmpipe and redirect caches onto the read-only
+# container's writable /tmp mount.
+ENV HOME=/tmp XDG_CACHE_HOME=/tmp TMPDIR=/tmp VK_DRIVER_FILES=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json
+LABEL org.opencontainers.image.source="https://github.com/omacom/omarchy-local-ai"
+LABEL org.opencontainers.image.description="stable-diffusion.cpp's sd-server, built with Honeykrisp Vulkan for Apple Silicon in omarchy-local-ai"
+LABEL org.opencontainers.image.licenses="MIT"
+EXPOSE 1234
+CMD ["sd-server", "--listen-ip", "0.0.0.0", "--listen-port", "1234"]

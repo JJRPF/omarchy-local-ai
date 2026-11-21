@@ -1,0 +1,21 @@
+# acestep.cpp's ace-server for Apple Silicon under Asahi, built by Omacom from
+# images/acestep-apple: the same commit and patch as images/acestep (the key from ACE_API_KEY or
+# --api-key-file) on Fedora's arm64 Mesa, whose Honeykrisp drives Apple's AGX GPUs. Vulkan on
+# the render node only. It loads a model only when asked for a song and frees it after, and is
+# checked by the models it found (api = "acestep"), as acestep is.
+image = "ghcr.io/omacom/omarchy-local-ai/acestep-apple@sha256:02783307713cfcaa835b3d73ac15192bfd803c24e5ff86a4b0d46867de0c8cbb"
+tier = "third-party"
+review = "reviews/acestep-apple-02783307713c.toml"
+api = "acestep"
+port = 8085
+command = ["ace-server", "--host", "0.0.0.0", "--port", "8085"]
+health = { probe = ["/bin/sh", "-c", "curl -fsS -H \"Authorization: Bearer $OMARCHY_LOCAL_KEY\" http://127.0.0.1:8085/health"] }
+# It writes nothing; the tmpfs is for the Vulkan driver's caches.
+run = { devices = ["render"], group_add = "keep-groups", tmpfs = "/tmp" }
+# Its image carries Honeykrisp only, so it runs on Apple GPUs.
+gpus = ["apple"]
+reserved = ["--host", "--port", "--api-key", "--api-key-file", "ACE_API_KEY"]
+
+[inputs]
+model = { arg = "--models" }
+key = { env = "ACE_API_KEY" }
