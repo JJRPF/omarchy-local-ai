@@ -1,0 +1,28 @@
+recipe = "ace-step-1.5-turbo-acestep-apple"
+measured_at = "2026-11-21"
+image = "ghcr.io/omacom/omarchy-local-ai/acestep-apple@sha256:02783307713cfcaa835b3d73ac15192bfd803c24e5ff86a4b0d46867de0c8cbb"
+load_seconds = 1.0
+fileset = "75ca030f848772d4"
+method = "a 60 s song with given lyrics through /lm then /synth on the engine-run server, the turbo model's own 8 steps, to 128 kbit/s MP3; GPU memory from user_committed in the render node's gpu_memory, every half second"
+
+[machine]
+platform = "aarch64-apple"
+gpu = "apple-g14x"
+ram_class = 32
+system = "MacBook Pro (M2 Pro, 32 GB)"
+kernel = "7.2.11-16-1-ARCH"
+cpu = "Blizzard-M2-Pro + Avalanche-M2-Pro"
+
+[memory]
+observed_at_load_gib = -0.0
+min_available_during_bench_gib = 13.1
+peak_gpu_gib = 10.3
+total_gib = 30.9
+
+[music]
+song_60s_written_s = 56.1
+song_60s_rendered_s = 37.1
+
+[[artifacts]]
+repo = "Serveurperso/ACE-Step-1.5-GGUF"
+revision = "666ac70204440867d8c01ba4b119cc79c95b370a"

@@ -1,0 +1,49 @@
+recipe = "qwen3.8-27b-mlx-apple"
+measured_at = "2026-11-21"
+image = "ghcr.io/omacom/omarchy-local-ai/mlx-apple@sha256:9efd7ff3c474c56015e2da755560c14b54147195f4487395782fe7a996fed977"
+ctx = 16384
+load_seconds = 13.0
+fileset = "2662a0fff293372c"
+method = "by hand, a short prompt, a ~2K-token prompt (the last 7000 characters of bench/context.txt plus its question) and the code-copying edit of bench/edit.py.txt, by hand through /v1/chat/completions after a 128-token warmup: temperature 0, enable_thinking false, 512 tokens out, streamed; tools/bench's ~32K-token prompt was skipped, it exhausts the memory of a 32 GB Mac; GPU memory from user_committed in the render node's gpu_memory, every half second"
+
+[machine]
+platform = "aarch64-apple"
+gpu = "apple-g14x"
+ram_class = 32
+system = "MacBook Pro (M2 Pro, 32 GB)"
+kernel = "7.2.11-16-1-ARCH"
+cpu = "Blizzard-M2-Pro + Avalanche-M2-Pro"
+
+[memory]
+observed_at_load_gib = 14.3
+min_available_during_bench_gib = 6.2
+peak_gpu_gib = 18.4
+total_gib = 30.9
+
+[short]
+prompt_tokens = 41
+completion_tokens = 99
+ttft_s = 2.83
+prefill_tok_s = 14.5
+decode_tok_s = 2.6
+total_s = 40.77
+
+[context_2k]
+prompt_tokens = 2030
+completion_tokens = 512
+ttft_s = 39.94
+prefill_tok_s = 50.8
+decode_tok_s = 2.3
+total_s = 263.93
+
+[edit]
+prompt_tokens = 2306
+completion_tokens = 512
+ttft_s = 46.79
+prefill_tok_s = 49.3
+decode_tok_s = 2.2
+total_s = 274.38
+
+[[artifacts]]
+repo = "mlx-community/Qwen3.8-27B-4bit"
+revision = "b935172e4bb5dcd0543774a34748fb92422e3027"

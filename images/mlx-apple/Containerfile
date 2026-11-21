@@ -1,0 +1,113 @@
+# omarchy-mlx server for Apple Silicon (Asahi/Aurora Honeykrisp Vulkan on Fedora 44 ARM64),
+# based on joshuaswarren/omarchy-mlx at a pinned release tag. Builds the qualified Honeykrisp
+# Vulkan ICD (joshuaswarren/mesa-1 with cooperative matrices + G14X CDM barrier fixes) privately
+# under /usr/lib/omarchy-mlx/vulkan/ and leaves Fedora's system Mesa ICD in place as fallback.
+
+ARG BASE=docker.io/library/fedora@sha256:4388ba9b8c96a9c1af4026220ac17ea7a577c1352cc8855409e4615b9f1843f9
+
+FROM ${BASE} AS mesa
+RUN dnf install -y --setopt=install_weak_deps=False \
+      meson ninja-build gcc gcc-c++ clang clang-devel llvm-devel libclc-devel \
+      spirv-llvm-translator-devel spirv-tools-devel glslang libdrm-devel \
+      elfutils-libelf-devel expat-devel zlib-ng-compat-devel libzstd-devel \
+      python3-mako python3-pyyaml python3-packaging bison flex pkgconf-pkg-config
+ARG MESA_COMMIT=439dc032d70ab9ec7e3b40afd4efd920f75c56f1
+ARG MESA_SHA256=fc26edaef4b6025435416b9ac9d145869b967b5ce564d7a216ab3a79bd6a6ecf
+RUN curl -fsSL --retry 3 --retry-all-errors "https://github.com/joshuaswarren/mesa-1/archive/${MESA_COMMIT}.tar.gz" -o /tmp/mesa.tar.gz \
+ && echo "${MESA_SHA256}  /tmp/mesa.tar.gz" | sha256sum -c - \
+ && mkdir -p /mesa-src \
+ && tar -xzf /tmp/mesa.tar.gz -C /mesa-src --strip-components=1 \
+ && rm -f /tmp/mesa.tar.gz
+RUN MESA_SHA="$(printf '%.10s' "$MESA_COMMIT")" \
+ && export MESA_GIT_SHA1_OVERRIDE="$MESA_SHA" \
+ && meson setup /mesa-src /mesa-build \
+      --prefix=/usr \
+      --libdir=lib \
+      --buildtype=release \
+      -Db_ndebug=true \
+      -Dvulkan-drivers=asahi \
+      -Dgallium-drivers= \
+      -Dplatforms= \
+      -Dvulkan-layers= \
+      -Dopengl=false \
+      -Dgles1=disabled \
+      -Dgles2=disabled \
+      -Degl=disabled \
+      -Dgbm=disabled \
+      -Dglx=disabled \
+      -Dllvm=enabled \
+      -Dshared-llvm=enabled \
+      -Dvalgrind=disabled \
+      -Dbuild-tests=false \
+ && meson compile -C /mesa-build -j"$(nproc)" \
+ && DESTDIR=/mesa-stage meson install -C /mesa-build \
+ && grep -aq "(git-${MESA_SHA})" /mesa-stage/usr/lib/libvulkan_asahi.so \
+ && install -Dm755 /mesa-stage/usr/lib/libvulkan_asahi.so /mesa-out/usr/lib/omarchy-mlx/vulkan/libvulkan_asahi.so \
+ && python3 -c 'import json; d = json.load(open("/mesa-stage/usr/share/vulkan/icd.d/asahi_icd.aarch64.json")); d["ICD"]["library_path"] = "/usr/lib/omarchy-mlx/vulkan/libvulkan_asahi.so"; open("/mesa-out/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json", "w").write(json.dumps(d, indent=4) + "\n")' \
+ && chmod 0644 /mesa-out/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json \
+ && printf '%s\n' "$MESA_SHA" > /mesa-out/usr/lib/omarchy-mlx/vulkan/mesa-git-sha \
+ && chmod 0644 /mesa-out/usr/lib/omarchy-mlx/vulkan/mesa-git-sha \
+ && install -Dm644 /mesa-src/docs/license.rst /mesa-out/usr/share/licenses/omarchy-mlx-vulkan/license.rst \
+ && ldd /mesa-out/usr/lib/omarchy-mlx/vulkan/libvulkan_asahi.so
+
+FROM ${BASE} AS venv
+RUN dnf install -y --setopt=install_weak_deps=False \
+      python3 python3-pip patch openblas lapack libgfortran vulkan-loader
+ARG BUILD=v0.7.47
+ARG SRC_SHA256=fb1551378da134fa285dcfc6d1314e746b0fec687a2c70262915fabd75c25674
+ARG VENDOR_SHA256=31a9ed2075865d41e84729b850c1bdf9f66530f9b12df7bfb50cd80c472555f4
+RUN curl -fsSL --retry 3 --retry-all-errors "https://github.com/joshuaswarren/omarchy-mlx/archive/refs/tags/${BUILD}.tar.gz" -o /tmp/src.tar.gz \
+ && echo "${SRC_SHA256}  /tmp/src.tar.gz" | sha256sum -c - \
+ && curl -fsSL --retry 3 --retry-all-errors "https://github.com/joshuaswarren/omarchy-mlx/releases/download/${BUILD}/omarchy-mlx-vendor-wheels-${BUILD}-cp314-aarch64.tar" -o /tmp/vendor.tar \
+ && echo "${VENDOR_SHA256}  /tmp/vendor.tar" | sha256sum -c - \
+ && mkdir -p /work/src /work/vendor \
+ && tar -xzf /tmp/src.tar.gz -C /work/src --strip-components=1 \
+ && tar -xf /tmp/vendor.tar -C /work/vendor --strip-components=1 \
+ && rm -f /tmp/src.tar.gz /tmp/vendor.tar \
+ && test -f /work/vendor/requirements-lock.txt \
+ && ls /work/vendor/mlx_omarchy-*.whl >/dev/null
+# Build the private venv offline from hash-locked wheels; keep libmlx.so unstripped
+# so wheel RECORD provenance checks succeed, and stamp the wheel commit token for _mlxlm_server.
+RUN cd /work/src \
+ && MLX_OMARCHY_CONV_RING=0 bash install.sh --system \
+      --dest-root /stage \
+      --vendor /work/vendor \
+      --lock /work/vendor/requirements-lock.txt \
+      --python python3.14 \
+ && LC_ALL=C find /stage -name '*[! -~]*' -delete \
+ && PYTHONPATH=/work/src/serve /stage/usr/lib/omarchy-mlx/venv/bin/python -c 'import importlib.metadata, pathlib; from mlx_omarchy_serve._mlxlm_server import _wheel_commit; commit = _wheel_commit(importlib.metadata.version("mlx-omarchy")); assert commit; site = next(pathlib.Path("/stage/usr/lib/omarchy-mlx/venv/lib").glob("python3.*/site-packages")); (site / "mlx_omarchy_serve" / ".build-commit").write_text(commit + "\n")' \
+ && python3 /work/src/scripts/verify_runtime_assets.py /stage/usr/lib/omarchy-mlx/venv/lib/python3.14/site-packages/mlx/share/mlx-omarchy/parakeet-1 \
+ && /stage/usr/lib/omarchy-mlx/venv/bin/python -c 'import importlib.metadata, mlx.core, mlx_omarchy_paths, mlx_omarchy_serve; from mlx_omarchy_serve._mlxlm_server import SUPPORTED_MLXLM_VERSIONS, check_build_stamp; check_build_stamp(); assert importlib.metadata.version("mlx-lm") in SUPPORTED_MLXLM_VERSIONS'
+RUN mkdir -p /licenses \
+ && install -Dm644 /work/src/LICENSE /licenses/LICENSE \
+ && cp -a /work/src/LICENSES/. /licenses/
+
+FROM ${BASE}
+# Runtime shared libraries for Python 3.14, MLX BLAS/LAPACK, the private Honeykrisp
+# ICD (LLVM/SPIR-V/drm/elf), and Fedora's stock Mesa driver (fallback for M3/M4 chips).
+# curl is included in the Fedora base image for the health probe.
+RUN dnf install -y --setopt=install_weak_deps=False \
+      python3 openblas lapack libgfortran libgomp vulkan-loader mesa-vulkan-drivers \
+      llvm-libs libdrm elfutils-libelf expat libzstd spirv-tools-libs \
+ && dnf clean all
+COPY --from=venv /stage/usr/lib/omarchy-mlx /usr/lib/omarchy-mlx
+COPY --from=venv /stage/usr/share/omarchy-mlx /usr/share/omarchy-mlx
+COPY --from=venv /stage/usr/bin/mlx-omarchy* /usr/bin/
+COPY --from=mesa /mesa-out/usr/lib/omarchy-mlx/vulkan /usr/lib/omarchy-mlx/vulkan
+COPY --from=mesa /mesa-out/usr/share/licenses/omarchy-mlx-vulkan /usr/share/licenses/omarchy-mlx-vulkan
+COPY --from=venv /licenses /usr/share/licenses/omarchy-mlx
+COPY mlx-server.py /usr/bin/omarchy-mlx-server
+RUN chmod 0755 /usr/bin/omarchy-mlx-server \
+ && if ldd /usr/lib/omarchy-mlx/vulkan/libvulkan_asahi.so | grep -q 'not found'; then \
+      ldd /usr/lib/omarchy-mlx/vulkan/libvulkan_asahi.so; exit 1; \
+    fi \
+ && omarchy-mlx-server --help >/dev/null \
+ && /usr/lib/omarchy-mlx/venv/bin/python -c 'import importlib.metadata, mlx.core, mlx_omarchy_paths, mlx_omarchy_serve; from mlx_omarchy_serve._mlxlm_server import SUPPORTED_MLXLM_VERSIONS, check_build_stamp; check_build_stamp(); assert importlib.metadata.version("mlx-lm") in SUPPORTED_MLXLM_VERSIONS'
+# Leave VK_DRIVER_FILES unset so omarchy-mlx uses /usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json
+# with automatic fallback to Fedora's system ICD; keep all caches and offline guards in /tmp.
+ENV HOME=/tmp XDG_CACHE_HOME=/tmp TMPDIR=/tmp HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+LABEL org.opencontainers.image.source="https://github.com/omacom/omarchy-local-ai"
+LABEL org.opencontainers.image.description="omarchy-mlx OpenAI-compatible server with Honeykrisp coopmat Vulkan for Apple Silicon in omarchy-local-ai"
+LABEL org.opencontainers.image.licenses="MIT"
+EXPOSE 8080
+CMD ["omarchy-mlx-server", "--host", "0.0.0.0", "--port", "8080"]

@@ -1,0 +1,40 @@
+recipe = "flux2-klein-4b-sdcpp-apple"
+measured_at = "2026-11-21"
+image = "ghcr.io/omacom/omarchy-local-ai/sdcpp-apple@sha256:e346a808628defc0ee0b9439b9d4322805ebd5f5970722d1b2761d235de00975"
+load_seconds = 3.0
+fileset = "004c5cd45fc1b6f0"
+method = "3 1024x1024 images (4 steps, the recipe's defaults) through /v1/images/generations, run by hand: 170.0, 171.7 and 163.5 s (median 170.0); the unit's 15.75 GiB MemoryMax was reached, the VAE decode ran out of memory and retried with tiling; GPU memory from user_committed in the render node's gpu_memory, every half second"
+
+[machine]
+platform = "aarch64-apple"
+gpu = "apple-g14x"
+ram_class = 32
+system = "MacBook Pro (M2 Pro, 32 GB)"
+kernel = "7.2.11-16-1-ARCH"
+cpu = "Blizzard-M2-Pro + Avalanche-M2-Pro"
+
+[memory]
+observed_at_load_gib = 0.1
+min_available_during_bench_gib = 6.5
+peak_gpu_gib = 20.25
+total_gib = 30.9
+
+[generation]
+width = 1024
+height = 1024
+steps = 4
+images = 3
+first_image_s = 170.0
+seconds_per_image = 170.0
+
+[[artifacts]]
+repo = "leejet/FLUX.2-klein-4B-GGUF"
+revision = "3b1f5a9dc3abb32238b053aeb3d823c30afdacbd"
+
+[[artifacts]]
+repo = "unsloth/Qwen3-4B-GGUF"
+revision = "22c9fc8a8c7700b76a1789366280a6a5a1ad1120"
+
+[[artifacts]]
+repo = "Comfy-Org/flux2-klein-4B"
+revision = "5b3abca5c0dc1ecd4eaf3340868d09063fc1c965"

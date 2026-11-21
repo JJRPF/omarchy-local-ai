@@ -1,0 +1,17 @@
+image = "ghcr.io/omacom/omarchy-local-ai/sdcpp-apple@sha256:e346a808628defc0ee0b9439b9d4322805ebd5f5970722d1b2761d235de00975"
+publisher = "Omacom (built from images/sdcpp-apple by this repository's workflow: leejet/stable-diffusion.cpp 532d2c15 with the two patches of images/sdcpp)"
+reviewer = "Claude Code"
+date = "2026-11-21"
+version = "stable-diffusion.cpp 532d2c15c430a785a712b2d94281f04e733008a4 + patches 0001 (API key from SD_API_KEY or --api-key-file) and 0002 (stop on SIGINT/SIGTERM)"
+source = "open (MIT), https://github.com/leejet/stable-diffusion.cpp; image recipe images/sdcpp-apple"
+license_url = "https://raw.githubusercontent.com/leejet/stable-diffusion.cpp/532d2c15c430a785a712b2d94281f04e733008a4/LICENSE"
+license_sha256 = "b53fa08f515cb5a6fff7b9fd8fcd0961a4b80df29d74372d25e1f9171aa042ee"
+checked = [
+  "license: as reviews/sdcpp-ce64fc9ea614.toml (same commit and patches); the texts ship in /usr/share/licenses/stable-diffusion.cpp",
+  "build: images/sdcpp-apple's Containerfile builds leejet/stable-diffusion.cpp at 532d2c15 with its two patches on docker.io/library/fedora@sha256:4388ba9b8c96a9c1af4026220ac17ea7a577c1352cc8855409e4615b9f1843f9 (Fedora 44 arm64, GGML_NATIVE off), with mesa-vulkan-drivers 26.2.7 (Honeykrisp): Vulkan only",
+  "behavior: loads the diffusion model, text encoder and VAE from local paths given as arguments; the image carries no model weights, they arrive by the engine's read-only /models mount",
+  "acceptance (2026-11-21): serves with a read-only root and a tmpfs at /tmp, all capabilities dropped (CapEff 0), no-new-privileges and only the render node (Honeykrisp on an Apple M2 Pro, 32 GB), generating 1024x1024 FLUX.2 Klein 4B images on the GPU in 164 to 172 s each (the VAE decode runs out of memory under the unit's 15.75 GiB cap and retries with tiling, 29 s of that); it writes nothing outside /tmp",
+  "acceptance (2026-11-21): with --network none outbound connections fail (DNS fails)",
+  "acceptance (2026-11-21): rejects requests without the key (401) and serves them with it (200) on /v1/models",
+  "acceptance (2026-11-21): stops on SIGTERM in about 0.7 s with status 0",
+]

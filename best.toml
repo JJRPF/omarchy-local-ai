@@ -48,3 +48,10 @@ recipes = ["glm-5.3-flash-tensorfold-pair", "deepseek-v4.1-flash-tensorfold-pair
 gpu = "intel-arc-b390"
 ram_class = 64
 recipes = ["qwen3.6-35b-a3b-llamacpp"]
+
+# On an M2 Pro a 4-bit 27B decodes at 2 tokens a second and the 4B at 6 to 13; FLUX.2 Klein takes about 170 s an image.
+[[class]]
+gpu = "apple-g14x"
+ram_class = 32
+recipes = ["qwen3-4b-instruct-2507-mlx-apple"]
+images = ["flux2-klein-4b-sdcpp-apple"]

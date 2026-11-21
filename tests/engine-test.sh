@@ -148,7 +148,7 @@ rival = dict(gpu, family="amd-other")
 tied = dict(profile, gpus=[gpu, rival])
 raises("different GPU families tied for memory require selection", lambda: a.choose_gpu(tied), "--gpu")
 check("explicit GPU resolves a memory tie", a.choose_gpu(tied, "amd-other") == rival)
-with patch.object(a, "platform_name", return_value="aarch64-n1x"), patch.object(a, "amd_gpus", return_value=[]), patch.object(a, "intel_gpus", return_value=[]), patch.object(a, "meminfo", return_value={"MemTotal": 120 * 2**30}):
+with patch.object(a, "platform_name", return_value="aarch64-n1x"), patch.object(a, "amd_gpus", return_value=[]), patch.object(a, "intel_gpus", return_value=[]), patch.object(a, "apple_gpus", return_value=[]), patch.object(a, "meminfo", return_value={"MemTotal": 120 * 2**30}):
   n1x = a.machine_profile()
 check("an N1x laptop has a unified NVIDIA GPU of its own family", n1x["ram_class"] == 128 and [(g["vendor"], g["family"], g["memory_gib"]) for g in n1x["gpus"]] == [("nvidia", "nvidia-n1x", 120)])
 spark = dict(recipe, hardware=[{"gpu": "nvidia-gb10", "ram_class": 128, "measured": "measurements/model.toml"}])
@@ -199,7 +199,64 @@ check("a runtime's gpus must be vendors or GPU classes its devices reach",
       and any("gpus" in e for e in a.validate_runtime("server", dict(runtime, gpus=["arm"])))
       and any("can't be reached" in e for e in a.validate_runtime("server", dict(runtime, gpus=["nvidia-gb10"], run={"devices": ["render"]})))
       and any("can't be reached" in e for e in a.validate_runtime("server", dict(runtime, gpus=["intel"], run={"devices": ["render", "kfd"]})))
+      and any("can't be reached" in e for e in a.validate_runtime("server", dict(runtime, gpus=["apple"], run={"devices": ["render", "kfd"]})))
+      and any("can't be reached" in e for e in a.validate_runtime("server", dict(runtime, gpus=["apple-g14x"], run={"devices": ["cdi-nvidia"]})))
       and any("can't be reached" in e for e in a.validate_runtime("server", dict(runtime, gpus=["amd"], run={"devices": []}))))
+
+# Apple Silicon under Asahi/Aurora: Vulkan on the render node, HK_SYSMEM heap raising, and gpu_memory tracking.
+apple_root = Path(os.environ["HOME"]) / "drm-apple"
+(apple_root / "renderD128" / "device").mkdir(parents=True)
+(apple_root / "renderD128" / "device" / "uevent").write_text(
+  "DRIVER=asahi\nOF_NAME=gpu\nOF_COMPATIBLE_0=apple,agx-t6020\nOF_COMPATIBLE_1=apple,agx-g14x\nOF_COMPATIBLE_N=2\n")
+(apple_root / "renderD128" / "device" / "gpu_memory").write_text(
+  "user_committed 2147483648\nkernel_resident 1073741824\nclient_limit 0\n")
+(apple_root / "renderD129" / "device").mkdir(parents=True)
+(apple_root / "renderD129" / "device" / "uevent").write_text("DRIVER=amdgpu\nOF_COMPATIBLE_N=0\n")
+(apple_root / "renderD130" / "device").mkdir(parents=True)
+(apple_root / "renderD130" / "device" / "uevent").write_text(
+  "DRIVER=aurora\nOF_COMPATIBLE_0=apple,agx-t6000\nOF_COMPATIBLE_1=apple,agx-g13x\nOF_COMPATIBLE_N=2\n")
+(apple_root / "renderD131" / "device").mkdir(parents=True)
+(apple_root / "renderD131" / "device" / "uevent").write_text(
+  "DRIVER=asahi\nOF_NAME=gpu\nOF_COMPATIBLE_N=0\n")
+apple_32 = a.apple_gpus(32.0, drm_root=str(apple_root))
+check("an Asahi or aurora render node is an Apple GPU of the generation its SoC shares",
+      [(g["vendor"], g["family"], g["render_node"]) for g in apple_32] ==
+      [("apple", "apple-g14x", "/dev/dri/renderD128"), ("apple", "apple-g13x", "/dev/dri/renderD130"), ("apple", "apple-agx", "/dev/dri/renderD131")],
+      str(apple_32))
+check("a 32 GB Apple GPU raises HK_SYSMEM to RAM minus desktop reserve",
+      apple_32[0]["memory_gib"] == 24 and apple_32[0]["hk_sysmem_bytes"] == 24 * 2**30 and apple_32[0]["unified"] and apple_32[0]["sysfs"] == "")
+apple_16 = a.apple_gpus(16.0, drm_root=str(apple_root))
+check("a 16 GB Apple GPU keeps the 50% heap without setting HK_SYSMEM",
+      apple_16[0]["memory_gib"] == 8 and "hk_sysmem_bytes" not in apple_16[0])
+apple_96 = a.apple_gpus(96.0, drm_root=str(apple_root))
+check("a 96 GB Apple GPU clamps HK_SYSMEM at the 62 GiB GPU VA ceiling",
+      apple_96[0]["memory_gib"] == 62 and apple_96[0]["hk_sysmem_bytes"] == 62 * 2**30)
+(apple_root / "renderD128" / "device" / "gpu_memory").write_text(
+  f"user_committed 2147483648\nkernel_resident 1073741824\nclient_limit {47 * 2**30}\n")
+apple_clamped = a.apple_gpus(96.0, drm_root=str(apple_root))
+check("an Apple kernel gpu_memory client_limit clamps the heap",
+      apple_clamped[0]["memory_gib"] == 47 and apple_clamped[0]["hk_sysmem_bytes"] == 47 * 2**30)
+(apple_root / "renderD128" / "device" / "gpu_memory").write_text(
+  "user_committed 2147483648\nkernel_resident 1073741824\nclient_limit 0\n")
+for gb in (16, 24, 32, 36, 48, 96):
+  with patch.object(a, "platform_name", return_value="aarch64-apple"), patch.object(a, "amd_gpus", return_value=[]), \
+       patch.object(a, "intel_gpus", return_value=[]), patch.object(a, "apple_gpus", return_value=[dict(apple_32[0])]), \
+       patch.object(a, "meminfo", return_value={"MemTotal": gb * 2**30}):
+    mac = a.machine_profile()
+    check(f"Apple machine_profile supports {gb} GB RAM class", mac["ram_class"] == gb and a.choose_gpu(mac)["family"] == "apple-g14x")
+apple_rt = dict(runtime, gpus=["apple", "apple-g14x"], run={"devices": ["render"]})
+check("an Apple runtime validates with render device and matches vendor or generation",
+      not a.validate_runtime("mlx-apple", apple_rt)
+      and a.runtime_supports(apple_rt, apple_32[0])
+      and a.runtime_supports(dict(runtime, gpus=["apple-g14x"], run={"devices": ["render"]}), apple_32[0])
+      and not a.runtime_supports(dict(runtime, gpus=["apple-g13x"], run={"devices": ["render"]}), apple_32[0]))
+check("no GPU memory cap waits for a reboot on Apple", not a.gpu_memory_pending(dict(variant, peak_gpu_gib=20), apple_32[0]))
+with patch.object(a, "meminfo", return_value={"MemTotal": 32 * 2**30, "MemAvailable": 25 * 2**30}):
+  check("an Apple GPU with gpu_memory subtracts user_committed + kernel_resident",
+        a.free_memory(apple_32[0]) == (25.0, 21.0), str(a.free_memory(apple_32[0])))
+with patch.object(a, "meminfo", return_value={"MemTotal": 32 * 2**30, "MemAvailable": 20 * 2**30}):
+  check("an Apple GPU without gpu_memory reports free RAM within its heap",
+        a.free_memory(apple_32[1]) == (20.0, 20.0) and a.free_memory(dict(apple_32[1], memory_gib=16.0)) == (20.0, 16.0))
 check("GPU peak exceeding capacity does not fit", not a.fits(dict(variant, peak_gpu_gib=49), profile, gpu)[0])
 check("RAM fit preserves desktop reserve", not a.fits(dict(variant, peak_ram_gib=57), profile, gpu)[0])
 with patch.object(a, "free_memory", return_value=(1, 1)), patch.object(a, "top_memory_users", return_value="browser (12 GiB), editor (4 GiB)"), patch.object(a.time, "sleep"):
@@ -213,7 +270,7 @@ with patch.object(a, "free_memory", return_value=(48.6, 54)), patch.object(a, "c
 
 # A 64 GB Strix Halo on a stock kernel: the GPU maps half of RAM until use raises the cap.
 halo = {"vendor": "amd", "family": "amd-strix-halo", "memory_gib": 31.6, "unified": True}
-with patch.object(a, "platform_name", return_value="x86"), patch.object(a, "amd_gpus", return_value=[dict(halo)]), patch.object(a, "intel_gpus", return_value=[]), patch.object(a, "meminfo", return_value={"MemTotal": 62 * 2**30}):
+with patch.object(a, "platform_name", return_value="x86"), patch.object(a, "amd_gpus", return_value=[dict(halo)]), patch.object(a, "intel_gpus", return_value=[]), patch.object(a, "apple_gpus", return_value=[]), patch.object(a, "meminfo", return_value={"MemTotal": 62 * 2**30}):
   halo = a.machine_profile()["gpus"][0]
 needs_more = dict(variant, peak_gpu_gib=38, peak_ram_gib=38)
 check("a unified AMD GPU fits by the cap use can raise it to", halo["max_memory_gib"] == 54 and a.fits(needs_more, profile, halo)[0])
@@ -376,6 +433,20 @@ env_rt = copy.deepcopy(rt)
 env_rt["inputs"]["model"] = {"env": "MODEL_PATH"}
 env_text = a.render_container("model", changed, env_rt, variant, roles, gpu, "a" * 16)
 check("environment values are quoted and escaped", 'Environment="MODEL_PATH=/models/50%% $$HOME \\"quoted space\\" \\\\tail"' in env_text)
+unit_32 = a.render_container("model", recipe, apple_rt, variant, {"model": "model.gguf"}, apple_32[0], "a" * 16)
+unit_16 = a.render_container("model", recipe, apple_rt, variant, {"model": "model.gguf"}, apple_16[0], "a" * 16)
+unit_amd = a.render_container("model", recipe, runtime, variant, {"model": "model.gguf"}, gpu, "a" * 16)
+# The variant peaks at 16 GiB: 16 * 1.25 + 2 = 22 GiB, under the 32 GB Mac's 24 GiB heap; the
+# 16 GB Mac's heap (its stock half of RAM) is the smaller bound there.
+cap_32 = 22 * 2**30
+cap_16 = int(apple_16[0]["memory_gib"] * 2**30) // 2**20 * 2**20
+check("an Apple unit's heap and cgroup are held to the variant's peak with headroom",
+      f'Environment="HK_SYSMEM={cap_32}"' in unit_32 and f"MemoryMax={cap_32}" in unit_32
+      and f'Environment="HK_SYSMEM={cap_16}"' in unit_16 and f"MemoryMax={cap_16}" in unit_16)
+check("an Apple unit OOM-killed in its cgroup stays down instead of restarting",
+      all(line in unit_32 for line in ("MemorySwapMax=0", "OOMPolicy=stop", "RestartPreventExitStatus=137 SIGKILL")))
+check("units off Apple get no HK_SYSMEM or memory cap",
+      "HK_SYSMEM=" not in unit_amd and "MemoryMax=" not in unit_amd and "RestartPreventExitStatus" not in unit_amd)
 positional_rt = copy.deepcopy(runtime)
 positional_rt["command"] = ["server", "serve"]
 positional_rt["inputs"]["model"] = {"positional": True}
@@ -575,7 +646,7 @@ for name in ("c" * 16, "c" * 16 + ".rank0", "d" * 16, "d" * 16 + ".rank0"):
   (base / name).mkdir(parents=True)
 a.prune_filesets("keep", "c" * 16)
 check("pruning keeps a file set's rank inputs and drops the others'", sorted(p.name for p in base.iterdir()) == ["c" * 16, "c" * 16 + ".rank0"])
-with patch.object(a, "platform_name", return_value="aarch64-gb10"), patch.object(a, "amd_gpus", side_effect=lambda: []), patch.object(a, "intel_gpus", return_value=[]):
+with patch.object(a, "platform_name", return_value="aarch64-gb10"), patch.object(a, "amd_gpus", side_effect=lambda: []), patch.object(a, "intel_gpus", return_value=[]), patch.object(a, "apple_gpus", return_value=[]):
   check("no pair without a record of one", "pair" not in a.machine_profile())
   Path(a.pair_path()).parent.mkdir(parents=True, exist_ok=True)
   Path(a.pair_path()).write_text(json.dumps({"peer": "10.99.0.2", "host": "spark2", "home": "/home/u", "ram_gib": 121.9}))

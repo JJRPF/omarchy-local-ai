@@ -1,0 +1,13 @@
+image = "ghcr.io/omacom/omarchy-local-ai/mlx-apple@sha256:9efd7ff3c474c56015e2da755560c14b54147195f4487395782fe7a996fed977"
+publisher = "Omacom (built from images/mlx-apple by this repository's workflow: joshuaswarren/omarchy-mlx v0.7.47 and joshuaswarren/mesa-1 439dc032)"
+reviewer = "Claude Code"
+date = "2026-11-21"
+version = "omarchy-mlx v0.7.47 (mlx-lm 0.31.3 on MLX's Vulkan backend) + Honeykrisp from joshuaswarren/mesa-1 439dc032d70ab9ec7e3b40afd4efd920f75c56f1"
+source = "open (MIT), https://github.com/joshuaswarren/omarchy-mlx; Mesa (MIT), https://github.com/joshuaswarren/mesa-1; image recipe images/mlx-apple"
+license_url = "https://raw.githubusercontent.com/joshuaswarren/omarchy-mlx/v0.7.47/LICENSE"
+license_sha256 = "a74138dc7f24477a0bdb283cfa7651db16d31e82b17a0c79dd7fcc9bd275431f"
+checked = [
+  "license: omarchy-mlx is MIT (the LICENSE at v0.7.47 hashes as above); MLX and mlx-lm are MIT; Mesa's Honeykrisp is MIT; the texts ship in /usr/share/licenses/omarchy-mlx and /usr/share/licenses/omarchy-mlx-vulkan",
+  "build: images/mlx-apple's Containerfile builds Honeykrisp from joshuaswarren/mesa-1 at 439dc032 (tarball sha256-checked) and installs omarchy-mlx v0.7.47 offline from its sha256-checked source and vendored wheels on docker.io/library/fedora@sha256:4388ba9b8c96a9c1af4026220ac17ea7a577c1352cc8855409e4615b9f1843f9 (Fedora 44 arm64), with Fedora's mesa-vulkan-drivers 26.2.7 as the fallback driver",
+  "behavior: loads an MLX model directory from the read-only /models mount given as --model; HF_HUB_OFFLINE and TRANSFORMERS_OFFLINE are set, so it fetches nothing; the image carries no model weights",
+]
