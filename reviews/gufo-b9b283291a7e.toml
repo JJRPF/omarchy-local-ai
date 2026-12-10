@@ -1,0 +1,15 @@
+image = "ghcr.io/omacom/omarchy-local-ai/gufo@sha256:b9b283291a7e6af392d1743693c8514c28cffe783d7ed1f6d1cca71fd47b1507"
+publisher = "Omacom (published by .github/workflows/images.yml as gufo:0.37.0-74 from images/gufo: Gufo 0.37.0 runtime closure from gufo-runtime with Caddy 2.11.9 in front)"
+reviewer = "Antigravity for David Heinemeier Hansson"
+date = "2026-12-01"
+version = "Gufo 0.37.0 (684b716), runtime closure extracted from ghcr.io/gufo-org/toolboxes/gufo-runtime@sha256:9548e9946c18cab9d135dd5dc2fad47e7bae0285d6240c100bb36a855bb1d4dc onto scratch; Caddy 2.11.9 (linux amd64 release, SHA-512 verified) and static busybox from alpine@sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63"
+source = "open (MIT), https://github.com/gufo-org/gufo; Caddy open (Apache-2.0), https://github.com/caddyserver/caddy; image recipe images/gufo in https://github.com/omacom/omarchy-local-ai"
+license_url = "https://raw.githubusercontent.com/gufo-org/gufo/684b716a567aee9e016cbe1e4fec22ae9344a7e8/LICENSE"
+license_sha256 = "dc53ee4f56ce33a1587e64df04b0d9ace8abd3e875e2b00f6f9f292405bf1001"
+checked = [
+  "license: MIT for Gufo's code (the LICENSE at 684b716 hashes as above, unchanged since 0.28.1); adapted code and dependencies keep their notices in /nix/store/*-gufo-*/share/licenses/gufo; Caddy is Apache-2.0, shipped in /usr/share/licenses/caddy; busybox-static is GPL-2.0-only",
+  "build: images/gufo's Containerfile stages only Gufo's Nix/ELF runtime closure (ROCm 10.1 runtime, hipblaslt/rocblas gfx1151 kernels, rocm-device-libs, XRT plugin, matching glibc-2.44 bash/curl) onto scratch with Caddy 2.11.9, static busybox, Caddyfile and serve (255.4 MB compressed, 6 layers, down from 3,808.5 MB / 104 layers); built and published as 0.37.0-74 by .github/workflows/images.yml (run 46735962132)",
+  "behavior: loads models from local paths only; fetches client-supplied image URLs, which the internal network blocks",
+  "auth: Gufo has had no API key since 0.29 (gufo-org/gufo#957), so serve puts Gufo on the container's loopback (127.0.0.1:18080) and Caddy, with its admin API, automatic HTTPS and config persistence off, on the model's port, refusing every request without 'Authorization: Bearer $GUFO_API_KEY'; serve refuses to start with an empty key",
+  "acceptance (2026-12-01): pulled anonymously from GHCR and verified under read-only root, tmpfs at /tmp, all capabilities dropped, no-new-privileges and --network none: gufo --version and gufo diagnose --section extensions --json report all 10 extensions/providers available with 100% ELF resolution, and Caddy returns 401 without or with a wrong key, 200 with the right key, and refuses an empty key",
+]

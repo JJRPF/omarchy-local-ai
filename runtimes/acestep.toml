@@ -3,9 +3,9 @@
 # Vulkan on the render node only, no ROCm. It takes the folder holding its models, loads one only
 # when asked for a song and frees it after, so it holds no GPU memory between songs and is checked
 # by the models it found (api = "acestep") instead of /v1/models.
-image = "ghcr.io/omacom/omarchy-local-ai/acestep@sha256:93d2296c887c1973cde30944be7ea70dee11ed85942f255229c01e8aa50c69e4"
+image = "ghcr.io/omacom/omarchy-local-ai/acestep@sha256:79222f2126708456e49f9c29795693084f6a7c9fbb78acd7475eb8e6f2906de9"
 tier = "third-party"
-review = "reviews/acestep-93d2296c887c.toml"
+review = "reviews/acestep-79222f212670.toml"
 api = "acestep"
 port = 8085
 command = ["ace-server", "--host", "0.0.0.0", "--port", "8085"]

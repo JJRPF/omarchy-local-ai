@@ -1,0 +1,50 @@
+name = "Inkling 2 Mini"
+runtime = "llamacpp-cuda-x86"
+vendor = "thinkingmachines"
+architecture = "moe"
+# Screenshots and photos through the checkpoint's vision tower, loaded via --mmproj.
+input = ["text", "image"]
+
+[[hardware]]
+gpu = "nvidia-rtx5090-laptop"
+measured = "measurements/inkling-2-mini-llamacpp-cuda-rtx5090-laptop.toml"
+
+# Unsloth's Dynamic 2.0 UD-Q4_K_XL build of Inkling 2 Mini (16.4 GiB) plus the BF16 vision
+# projector (613 MiB). Fits cleanly in 24 GB VRAM with q8_0 KV cache and DFlash2 at 131K context.
+[[artifacts]]
+repo = "unsloth/Inkling-2-Mini-GGUF"
+revision = "8078d149286eec7193795413b9e0643da6d11fa1"
+license = "apache-2.0"
+files = ["Inkling-2-Mini-UD-Q4_K_XL.gguf", "mmproj-BF16.gguf"]
+model = "Inkling-2-Mini-UD-Q4_K_XL.gguf"
+
+# IncoAI's DFlash2 block-diffusion drafter quantized to Q4_K_M (287 MiB), passed via --model-draft.
+[[artifacts]]
+repo = "na0x2c6/Inkling-2-Mini-DFlash2-GGUF"
+revision = "e12c9c89cf07a2e063a7a95cc753165c662976d1"
+license = "apache-2.0"
+files = ["Inkling-2-Mini-DFlash2-Q4_K_M.gguf"]
+draft = "Inkling-2-Mini-DFlash2-Q4_K_M.gguf"
+
+# Measured on a Razer Blade 18 (RTX 5090 Laptop 24 GB, hybrid display on Intel iGPU leaving
+# ~23.5 GiB free VRAM): 22.9 GiB VRAM at load in 8 s (23.1 GiB peak during tools/bench, 1.9 GiB
+# system RAM), 131K context with q8_0 KV cache, BF16 vision projector and DFlash2.
+[[variant]]
+ctx = 131072
+peak_ram_gib = 4
+peak_gpu_gib = 23.3
+
+# Thinking Machines' generation defaults: temperature 1.0, no top-p or top-k cut.
+[sampling]
+temperature = 1.0
+top_p = 1.0
+top_k = 0
+
+# Full GPU offload, one slot, Flash Attention with q8_0 KV cache, --ubatch-size 1024, DFlash2
+# block-diffusion speculative decoding (--spec-draft-n-max 7), and BF16 vision projector on GPU.
+[server]
+args = ["--gpu-layers", "all", "--parallel", "1", "--ubatch-size", "1024",
+        "--flash-attn", "on", "--jinja",
+        "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
+        "--spec-type", "draft-dflash2", "--spec-draft-n-max", "7",
+        "--mmproj", "/models/mmproj-BF16.gguf", "--mmproj-offload"]

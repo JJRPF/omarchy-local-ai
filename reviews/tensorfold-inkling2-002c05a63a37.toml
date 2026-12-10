@@ -1,0 +1,18 @@
+image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-inkling2@sha256:002c05a63a375a77128b217787d9291dc5883c069c324f107e6613eb109e83d8"
+publisher = "Omacom (published by .github/workflows/images.yml as tensorfold-inkling2:dc2ca8a1-64 from images/tensorfold-inkling2: jschmied/TensorFold dc2ca8a1 with MiaAI-Lab's Inkling-2-Mini-DGX-Spark-TensorFold v3 patches at df1a5abc)"
+reviewer = "Antigravity for David Heinemeier Hansson"
+date = "2026-11-30"
+version = "TensorFold at dc2ca8a1785df6ee5c8489ee7cd18e29cf7b4568 (the head of ashhart/TensorFold PR #4441, Jürgen Schmied's Inkling 2 Mini CUDA engine, on main 1587c8ca) with MiaAI-Lab's 49 patches (v3) at df1a5abc8a58aaab749863baf3e8b9f501d58936, built with Zig 0.17.0 and libtfgrammar over xgrammar v0.2.8 (97787376) on nvcr.io/nvidia/pytorch 26.07 (arm64)"
+source = "open (Apache-2.0), https://github.com/jschmied/TensorFold and https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold; image recipe images/tensorfold-inkling2 in https://github.com/omacom/omarchy-local-ai"
+license_url = "https://raw.githubusercontent.com/jschmied/TensorFold/dc2ca8a1785df6ee5c8489ee7cd18e29cf7b4568/LICENSE"
+license_sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+checked = [
+  "license: TensorFold at dc2ca8a1 is Apache-2.0 (its LICENSE hashes as above); MiaAI-Lab's recipe is Apache-2.0 (LICENSE at df1a5abc, SHA-256 c95bae1d1ce0235ecccd3560b772ec1efb97f348a79f0fbe0a634f0c2ccefe2c, NOTICE 3bfcb05cef42e464542608dc49733f1f9bff1f5f98b9a705bd8c4878ae164915); patch 0032 embeds knapcio's 64K hot-vocabulary bitmap (MIT) and patch 0042 uses Andy Shu's pico bf16x format (MIT, LICENSES/pico-MIT.txt); xgrammar and dlpack Apache-2.0, libjpeg-turbo and libwebp BSD-style, their texts in /opt/tensorfold/share/doc/tensorfold; the base is NVIDIA's PyTorch container under its own terms, as the other TensorFold images are",
+  "build: images/tensorfold-inkling2's Containerfile applies MiaAI-Lab's 49 patches (0001-0049) fetched at df1a5abc on top of jschmied/TensorFold dc2ca8a1, with Zig 0.17.0 and both image decoders checked by SHA-256, xgrammar at its pinned commit, curl for the health probe, and MiaAI-Lab's serving environment (TENSORFOLD_MEMORY_RESERVE_GIB=9, TF_INKLING2_ATTN_FP8=1, TF_INKLING2_ATTN_FP8_TC=1, TF_INKLING2_PREFILL_TC=1) with CUDA_CACHE_PATH in the tmpfs; built and published by .github/workflows/images.yml (run 46397648705)",
+  "behavior: tensorfold-native serves the model directory given as its argument with the DFlash2 drafter directory passed via --drafter; the image carries no weights; the runtime starts it with --no-update-check and reserves the learning, recall, recording, dashboard, URL-fetching and key flags",
+  "acceptance (2026-11-30): serves Inkling 2 Mini + DFlash2 on a 128 GB ASUS ProArt P14 N1x laptop running the desktop with a read-only root, all capabilities dropped (CapEff 0), no-new-privileges and the GPU through CDI; loads in 43.5 s (70.8 GiB, 8 streams), 69.8 tok/s on a short greedy reply, 3,073.4 tok/s prefill (+31% vs patches 0001-0030) and 54.5 tok/s decode at 38.6K, 3,093.5 tok/s prefill (+27%) and 75.2 tok/s decode on the edit, and 60.6–68.4 tok/s (+13%) on sampled T=1.0 thinking decode",
+  "acceptance (2026-11-30): outbound connections from the container fail",
+  "acceptance (2026-11-30): rejects requests without the key or with a wrong one (401) and serves them with it (200) on /v1/models; /health is open by design (200)",
+  "acceptance (2026-11-30): identifies a PNG image through the vision tower, and emits a structured tool call on /v1/chat/completions",
+  "acceptance (2026-11-30): stops on SIGTERM in 1.5 s and releases memory at once",
+]

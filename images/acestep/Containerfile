@@ -6,7 +6,7 @@
 ARG BASE=docker.io/library/archlinux@sha256:fcee73ea1b96e236248f53a213f71276cc9072d9025b58bce9915e32f19963ae
 
 FROM ${BASE} AS build
-RUN pacman -Syu --noconfirm --needed base-devel cmake git vulkan-headers vulkan-icd-loader shaderc spirv-headers
+RUN pacman -Syu --noconfirm --needed base-devel cmake git vulkan-headers vulkan-icd-loader vulkan-radeon vulkan-intel shaderc spirv-headers curl busybox
 ARG COMMIT=973517be024ff8b6bbd50e0adc9e308ab2ed71b3
 RUN git clone https://github.com/ServeurpersoCom/acestep.cpp /src \
  && git -C /src checkout --quiet "$COMMIT" \
@@ -16,21 +16,62 @@ COPY patches/ /patches/
 # with AVX-512 dies on an illegal instruction on Intel laptops before the GPU is reached.
 RUN git -C /src apply /patches/*.patch \
  && cmake -S /src -B /build -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release \
- && cmake --build /build --target ace-server -j"$(nproc)"
+ && cmake --build /build --target ace-server -j"$(nproc)" \
+ && strip --strip-unneeded /build/ace-server
 # The licenses of acestep.cpp, ggml and the third-party code built in.
 RUN mkdir -p /licenses \
  && cd /src \
  && find . -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \) -print \
     | while read -r file; do install -Dm644 "$file" "/licenses/${file#./}"; done
+# Stage a minimal runtime rootfs with only Mesa's RADV/ANV drivers, the Vulkan loader,
+# curl, static busybox (sh/ls/grep for health probes and CI), and their exact shared libs.
+RUN set -euo pipefail \
+ && mkdir -p /rootfs/usr/bin /rootfs/usr/lib /rootfs/etc /rootfs/tmp \
+             /rootfs/usr/share/vulkan/icd.d /rootfs/usr/share/vulkan/implicit_layer.d \
+             /rootfs/usr/share/drirc.d /rootfs/usr/share/licenses \
+ && chmod 1777 /rootfs/tmp \
+ && ln -s usr/bin /rootfs/bin \
+ && ln -s usr/bin /rootfs/sbin \
+ && ln -s usr/lib /rootfs/lib \
+ && ln -s usr/lib /rootfs/lib64 \
+ && printf 'root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:Nobody:/:/bin/false\n' > /rootfs/etc/passwd \
+ && printf 'root:x:0:\nvideo:x:986:\nrender:x:989:\nnobody:x:65534:\n' > /rootfs/etc/group \
+ && printf '127.0.0.1 localhost\n::1 localhost\n' > /rootfs/etc/hosts \
+ && printf 'hosts: files dns\n' > /rootfs/etc/nsswitch.conf \
+ && install -Dm755 /usr/bin/busybox /rootfs/usr/bin/busybox \
+ && for cmd in sh ls grep env; do ln -s busybox "/rootfs/usr/bin/$cmd"; done \
+ && install -Dm755 /usr/bin/curl /rootfs/usr/bin/curl \
+ && cp -a /usr/lib/libvulkan.so.1* /rootfs/usr/lib/ \
+ && cp -a /usr/lib/libvulkan_radeon.so /usr/lib/libvulkan_intel.so /rootfs/usr/lib/ \
+ && install -Dm644 /usr/share/vulkan/icd.d/radeon_icd.json /rootfs/usr/share/vulkan/icd.d/radeon_icd.json \
+ && install -Dm644 /usr/share/vulkan/icd.d/intel_icd.json /rootfs/usr/share/vulkan/icd.d/intel_icd.json \
+ && cp -a /usr/share/drirc.d/* /rootfs/usr/share/drirc.d/ \
+ && if [ -f /usr/lib/libVkLayer_MESA_device_select.so ]; then \
+      cp -a /usr/lib/libVkLayer_MESA_device_select.so /rootfs/usr/lib/; \
+      install -Dm644 /usr/share/vulkan/implicit_layer.d/VkLayer_MESA_device_select.json \
+        /rootfs/usr/share/vulkan/implicit_layer.d/VkLayer_MESA_device_select.json; \
+    fi \
+ && ldd /build/ace-server /usr/bin/curl /usr/lib/libgomp.so.1 /usr/lib/libvulkan.so.1 /usr/lib/libvulkan_radeon.so /usr/lib/libvulkan_intel.so /usr/lib/libVkLayer_MESA_device_select.so 2>/dev/null \
+    | awk '/=> \// { print $3 } /^\t\// { print $1 }' | sort -u \
+    | while read -r lib; do \
+        real=$(readlink -f "$lib"); \
+        base=$(basename "$lib"); rbase=$(basename "$real"); \
+        [ -e "/rootfs/usr/lib/$rbase" ] || cp -a "$real" "/rootfs/usr/lib/$rbase"; \
+        [ "$base" = "$rbase" ] || [ -L "/rootfs/usr/lib/$base" ] || ln -s "$rbase" "/rootfs/usr/lib/$base"; \
+      done \
+ && cp -a /usr/lib/libgomp.so.1* /rootfs/usr/lib/ \
+ && for pkg in vulkan-radeon vulkan-intel vulkan-icd-loader vulkan-mesa-implicit-layers curl busybox; do \
+      [ -d "/usr/share/licenses/$pkg" ] && cp -a "/usr/share/licenses/$pkg" /rootfs/usr/share/licenses/ || true; \
+    done \
+ && ldconfig -r /rootfs \
+ && find /rootfs -exec touch -h -d @0 {} +
 
-FROM ${BASE}
-# The Vulkan loader and Mesa's RADV and ANV drivers, which run AMD and Intel
-# GPUs; curl for the health probe.
-RUN pacman -Syu --noconfirm --needed vulkan-icd-loader vulkan-radeon vulkan-intel curl \
- && pacman -Scc --noconfirm
+FROM scratch
+COPY --from=build /rootfs/ /
 COPY --from=build /build/ace-server /usr/bin/ace-server
 COPY --from=build /licenses /usr/share/licenses/acestep.cpp
 COPY patches/ /usr/share/doc/acestep.cpp/patches/
+ENV PATH=/usr/bin:/bin
 LABEL org.opencontainers.image.source="https://github.com/omacom/omarchy-local-ai"
 LABEL org.opencontainers.image.description="acestep.cpp's ace-server, built with Vulkan for omarchy-local-ai"
 LABEL org.opencontainers.image.licenses="MIT"

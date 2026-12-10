@@ -1,0 +1,48 @@
+recipe = "minimax-h3-sdcpp-cuda-x86"
+measured_at = "2026-12-01"
+image = "ghcr.io/omacom/omarchy-local-ai/sdcpp-cuda-x86@sha256:770397cff161a5515d29a8a30d4949450f13d9b5e9cb2b9740c77d317b7982a5"
+load_seconds = 3.0
+fileset = "74f340a66930dc5c"
+method = "one 864x480, 56-frame (2.3 s at 24 fps) clip with sound through /sdcpp/v1/vid_gen on the engine-run server, at its default 4 steps with the turbo LoRA it lists, --flash-attn on and --vae-tiling on; GPU memory from the driver's count for the server's processes, every half second"
+
+[machine]
+platform = "x86"
+gpu = "nvidia-rtx5090-laptop"
+ram_class = 128
+vram_class = 24
+system = "Razer Blade 18 - RZ09-0582"
+kernel = "7.3.6-5-omarchy"
+cpu = "Intel(R) Core(TM) Ultra 9 290HX Plus"
+gpu_driver = "620.73.04"
+
+[memory]
+observed_at_load_gib = 0.2
+min_available_during_bench_gib = 109.5
+total_gib = 125.2
+peak_gpu_gib = 21.7
+
+# A 5 s clip, 864x480 and 124 frames, peaked at 23.1 GiB of GPU memory and took 72.8 s.
+[[clip]]
+frames = 124
+peak_gpu_gib = 23.1
+seconds = 72.8
+
+[generation]
+width = 864
+height = 480
+steps = 4
+images = 1
+first_image_s = 32.1
+seconds_per_image = 32.1
+
+[[artifacts]]
+repo = "leejet/MiniMax-H3-GGUF"
+revision = "eee1dd2f05b755b28bd1b785925cbfeebfcba9d9"
+
+[[artifacts]]
+repo = "PrunaAI/P-H3-Image-Comfy"
+revision = "44a0fb73f299da1bb715bdb5ff59ce3fd3c6f543"
+
+[[artifacts]]
+repo = "Comfy-Org/MiniMax-H3"
+revision = "4b53a35191437de05370da548e59aeabe2a5a09a"

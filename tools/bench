@@ -262,6 +262,7 @@ def cmd_bench(argv):
       "platform": active["profile"]["platform"],
       "gpu": active["gpu"],
       "ram_class": active["profile"]["ram_class"],
+      **({"vram_class": gpu["vram_class"]} if not gpu.get("unified") and gpu.get("vram_class") is not None else {}),
       "system": system_name(),
       "kernel": os.uname().release,
       "cpu": cpu_name(_read("/proc/cpuinfo"), lscpu_text()),
@@ -273,7 +274,7 @@ def cmd_bench(argv):
       "total_gib": round(gib(mem.get("MemTotal", 0)), 1),
       # What the GPU held at its busiest: the load's share plus what generating took on top, or
       # where the driver counts by process, the most the server's processes held.
-      **({"peak_gpu_gib": round(max(held) / 1024, 1) if any(held) else round(observed["gpu_used_gib"] + low_gpu[0] - min(low_gpu), 1)} if image and observed.get("gpu_used_gib") is not None else {}),
+      **({"peak_gpu_gib": round(max(held) / 1024, 1) if any(held) else round(observed["gpu_used_gib"] + low_gpu[0] - min(low_gpu), 1)} if (image or not gpu.get("unified")) and (any(held) or observed.get("gpu_used_gib") is not None) else {}),
     },
     "load_seconds": observed.get("load_seconds"),
     # A Hugging Face revision fixes every file's bytes, and the file set hashes the ones used.

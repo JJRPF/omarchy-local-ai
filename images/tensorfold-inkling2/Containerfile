@@ -1,0 +1,139 @@
+# Inkling 2 Mini on one DGX Spark or N1x: TensorFold's native server with the Inkling 2 Mini CUDA engine
+# (ashhart/TensorFold PR #4441, from Jürgen Schmied's fork) and MiaAI-Lab's Inkling-2-Mini-DGX-Spark-TensorFold
+# patches, as runtimes/tensorfold-inkling2.toml runs it, published as
+# ghcr.io/omacom/omarchy-local-ai/tensorfold-inkling2.
+#
+# Built with CUDA 13.3's nvcc and Zig 0.17.0, then unpacked onto debian:trixie-slim: the CUDA kernels are embedded
+# in tensorfold-native and the driver's libcuda arrives through CDI, so the runtime carries no CUDA toolkit or
+# PyTorch. Only the three libraries the server dlopens at run time are added, each pinned by checksum:
+# - libcublasLt 13 (CUDA 13.4's cuBLAS 13.8.0.4), a redistributable under the CUDA EULA (Attachment A).
+# - libturbojpeg 3.1.4.1 for JPEG pictures and libwebpdecoder 1.6.0 for WebP, placed in <binary dir>/../lib.
+#
+#   podman build --format docker -t tensorfold-inkling2 images/tensorfold-inkling2   (on an aarch64 machine)
+
+ARG DEBIAN=docker.io/library/debian:trixie-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4
+# nvidia/cuda:13.3.1-devel-ubuntu24.04 for arm64
+ARG CUDA_DEVEL=docker.io/nvidia/cuda@sha256:afc92f9727f96346f2912934f11e5a43aa0581aca4a826bd5c8fd4ab6b152bcc
+
+# PNG is built into the engine; JPEG and WebP go through these two pinned decoders, which the engine loads from
+# <binary dir>/../lib.
+FROM ${DEBIAN} AS codecs
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl cmake gcc libc6-dev make && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /opt/codecs/lib /opt/codecs/doc && \
+    curl -fsSL --retry 3 -o /tmp/libjpeg-turbo.tar.gz "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.4.1/libjpeg-turbo-3.1.4.1.tar.gz" && \
+    echo "ecae8008e2cc9ade2f2c1bb9d5e6d4fb73e7c433866a056bd82980741571a022  /tmp/libjpeg-turbo.tar.gz" | sha256sum -c - && \
+    tar -xzf /tmp/libjpeg-turbo.tar.gz -C /tmp && \
+    cmake -S /tmp/libjpeg-turbo-3.1.4.1 -B /tmp/build-jpeg -DCMAKE_BUILD_TYPE=Release -DENABLE_SHARED=ON -DENABLE_STATIC=OFF -DWITH_TURBOJPEG=ON -DWITH_JAVA=OFF && \
+    cmake --build /tmp/build-jpeg --target turbojpeg -j"$(nproc)" && \
+    cp -a /tmp/build-jpeg/libturbojpeg.so.0* /opt/codecs/lib/ && \
+    cp /tmp/libjpeg-turbo-3.1.4.1/LICENSE.md /opt/codecs/doc/libjpeg-turbo-LICENSE.md && \
+    cp /tmp/libjpeg-turbo-3.1.4.1/README.ijg /opt/codecs/doc/libjpeg-turbo-README.ijg && \
+    curl -fsSL --retry 3 -o /tmp/libwebp.tar.gz "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz" && \
+    echo "e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564  /tmp/libwebp.tar.gz" | sha256sum -c - && \
+    tar -xzf /tmp/libwebp.tar.gz -C /tmp && \
+    cmake -S /tmp/libwebp-1.6.0 -B /tmp/build-webp -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DWEBP_BUILD_ANIM_UTILS=OFF -DWEBP_BUILD_CWEBP=OFF -DWEBP_BUILD_DWEBP=OFF -DWEBP_BUILD_GIF2WEBP=OFF -DWEBP_BUILD_IMG2WEBP=OFF -DWEBP_BUILD_VWEBP=OFF -DWEBP_BUILD_WEBPINFO=OFF -DWEBP_BUILD_WEBPMUX=OFF -DWEBP_BUILD_EXTRAS=OFF -DWEBP_BUILD_LIBWEBPMUX=OFF && \
+    cmake --build /tmp/build-webp --target webpdecoder -j"$(nproc)" && \
+    cp -a /tmp/build-webp/libwebpdecoder.so.3* /opt/codecs/lib/ && \
+    cp /tmp/libwebp-1.6.0/COPYING /opt/codecs/doc/libwebp-BSD-3-Clause.txt && \
+    cp /tmp/libwebp-1.6.0/PATENTS /opt/codecs/doc/libwebp-PATENTS && \
+    rm -rf /tmp/libjpeg-turbo* /tmp/build-jpeg /tmp/libwebp* /tmp/build-webp
+
+FROM ${DEBIAN} AS cublas
+ARG CUBLAS_DEB=libcublas-13-4_13.8.0.4-1_arm64.deb
+ARG CUBLAS_SHA256=f4ae349c93e30bee37e2a667f5c98336ccb3bfae27c90b6a4b1228b5141f44aa
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/* && \
+    curl -fsSLo "/tmp/${CUBLAS_DEB}" "https://developer.download.nvidia.com/compute/cuda/repos/debian13/sbsa/${CUBLAS_DEB}" && \
+    echo "${CUBLAS_SHA256}  /tmp/${CUBLAS_DEB}" | sha256sum -c - && \
+    dpkg-deb -x "/tmp/${CUBLAS_DEB}" /tmp/cublas && \
+    mkdir -p /opt/cuda/lib && \
+    cp -a /tmp/cublas/usr/local/cuda-*/targets/*/lib/libcublasLt.so.13* /opt/cuda/lib/ && \
+    cp /tmp/cublas/usr/share/doc/libcublas-13-4/copyright /opt/cuda/NVIDIA-CUDA-EULA.txt && \
+    rm -rf "/tmp/${CUBLAS_DEB}" /tmp/cublas
+
+FROM ${CUDA_DEVEL} AS build
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl git xz-utils && \
+    rm -rf /var/lib/apt/lists/*
+ARG ZIG_VERSION=0.17.0
+ARG ZIG_SHA256=9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8
+RUN curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-linux-${ZIG_VERSION}.tar.xz" && \
+    echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c - && \
+    mkdir -p /opt/zig && tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1 && rm /tmp/zig.tar.xz && \
+    /opt/zig/zig version
+# The engine: PR #4441's head, which tags the published image (dc2ca8a1-<n>).
+ARG TF_REPO=https://github.com/jschmied/TensorFold.git
+ARG TF_REF=dc2ca8a1785df6ee5c8489ee7cd18e29cf7b4568
+RUN git init -q /tensorfold && cd /tensorfold && git remote add origin "${TF_REPO}" && \
+    git fetch -q --depth 1 origin "${TF_REF}" && git checkout -q --detach FETCH_HEAD && \
+    test "$(git rev-parse HEAD)" = "${TF_REF}"
+# MiaAI-Lab's recipe: its engine patches, applied in filename order.
+ARG RECIPE_REPO=https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold.git
+ARG RECIPE_REF=3c1c460cc9e0d1aeee97060f99c76ea45c8de92d
+RUN git init -q /src/recipe && cd /src/recipe && git remote add origin "${RECIPE_REPO}" && \
+    git fetch -q --depth 1 origin "${RECIPE_REF}" && git checkout -q --detach FETCH_HEAD && \
+    test "$(git rev-parse HEAD)" = "${RECIPE_REF}" && \
+    mkdir -p /opt/tf-patches /opt/tensorfold/share/doc/tensorfold/LICENSES-recipe && \
+    cp patches/*.patch /opt/tf-patches/ && \
+    for f in LICENSE NOTICE; do if [ -e "$f" ]; then cp "$f" /opt/tensorfold/share/doc/tensorfold/LICENSES-recipe/; fi; done && \
+    rm -rf /src/recipe && \
+    cd /tensorfold && \
+    for p in /opt/tf-patches/*.patch; do echo "applying ${p##*/}"; git apply --check "$p" && git apply "$p" || exit 1; done
+# Native server only: fatbins are embedded in tensorfold-native, and -Dstrip=true drops debug info.
+# ZIG_CPU targets the GB10/N1x's Cortex-X925 so the build is the same on any aarch64 machine.
+ARG NATIVE_FP_DECODE=1
+ARG ZIG_CPU=cortex_x925
+RUN cd /tensorfold && NFP=false && if [ "${NATIVE_FP_DECODE}" = 1 ]; then NFP=true; fi && \
+    /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Doptimize=fast -Dcpu=${ZIG_CPU} -Dstrip=true \
+      -Dnative-fp-decode=$NFP --prefix /opt/tensorfold -j"$(nproc)" native && \
+    test -x /opt/tensorfold/native/bin/tensorfold-native
+# libtfgrammar.so (structured output, required tool calls) over xgrammar v0.2.8 at its pinned commit; the engine
+# finds it in <binary dir>/../lib.
+ARG XGRAMMAR_REPO=https://github.com/mlc-ai/xgrammar
+ARG XGRAMMAR_TAG=v0.2.8
+ARG XGRAMMAR_REF=97787376faee5ed8466cfad57c99855e4ce2f6aa
+RUN git clone -q --depth 1 --branch "${XGRAMMAR_TAG}" --recurse-submodules --shallow-submodules "${XGRAMMAR_REPO}" /opt/xgrammar && \
+    test "$(git -C /opt/xgrammar rev-parse HEAD)" = "${XGRAMMAR_REF}" && \
+    cd /tensorfold && /opt/zig/zig build grammar -Dxgrammar=/opt/xgrammar -Doptimize=ReleaseFast -Dcpu=${ZIG_CPU} --prefix /opt/tensorfold -j"$(nproc)" && \
+    test -s /opt/tensorfold/native/lib/libtfgrammar.so && \
+    mkdir -p /opt/tensorfold/share/doc/tensorfold/LICENSES-grammar && \
+    cp /opt/xgrammar/LICENSE /opt/tensorfold/share/doc/tensorfold/LICENSES-grammar/xgrammar-Apache-2.0.txt && \
+    cp /opt/xgrammar/NOTICE /opt/tensorfold/share/doc/tensorfold/LICENSES-grammar/xgrammar-NOTICE.txt && \
+    cp /opt/xgrammar/3rdparty/dlpack/LICENSE /opt/tensorfold/share/doc/tensorfold/LICENSES-grammar/dlpack-Apache-2.0.txt
+RUN mkdir -p /opt/tensorfold/share/doc/tensorfold && cd /tensorfold && \
+    for f in LICENSE LICENSE.md LICENSES NOTICE THIRD_PARTY_NOTICES.md; do \
+      if [ -e "$f" ]; then cp -a "$f" /opt/tensorfold/share/doc/tensorfold/ || exit 1; fi; done
+
+FROM ${DEBIAN}
+# curl is the health probe; nothing else is added to the base.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=build /opt/tensorfold /opt/tensorfold
+COPY --from=codecs /opt/codecs/lib/ /opt/tensorfold/native/lib/
+COPY --from=codecs /opt/codecs/doc/ /opt/tensorfold/share/doc/tensorfold/LICENSES-codecs/
+COPY --from=cublas /opt/cuda/lib /opt/cuda/lib
+COPY --from=cublas /opt/cuda/NVIDIA-CUDA-EULA.txt /opt/tensorfold/share/doc/tensorfold/LICENSES-cublas/NVIDIA-CUDA-EULA-cuBLAS.txt
+RUN ln -s /opt/tensorfold/native/bin/tensorfold-native /usr/local/bin/tensorfold-native
+# The root file system is read only under omarchy-local-ai; caches (including the driver's compiled-kernel cache)
+# go to the tmpfs /tmp. MiaAI-Lab's serving defaults: 9 GiB kept free (12.2 by default), which goes to the prompt
+# cache; the attention projections in FP8 and the prompt's experts on the FP4/MXFP8 tensor cores.
+ENV HOME=/tmp \
+    XDG_CACHE_HOME=/tmp/cache \
+    LD_LIBRARY_PATH=/opt/cuda/lib \
+    CUDA_CACHE_PATH=/tmp/nv \
+    TENSORFOLD_NO_UPDATE_CHECK=1 \
+    TENSORFOLD_MEMORY_RESERVE_GIB=9 \
+    TF_INKLING2_ATTN_FP8=1 \
+    TF_INKLING2_PREFILL_TC=1 \
+    TF_INKLING2_ATTN_FP8_TC=1
+LABEL org.opencontainers.image.source="https://github.com/omacom/omarchy-local-ai" \
+      org.opencontainers.image.licenses="Apache-2.0 AND MIT AND BSD-3-Clause AND IJG AND Zlib AND LicenseRef-NVIDIA-CUDA-EULA" \
+      org.opencontainers.image.description="TensorFold's native server for Inkling 2 Mini on one DGX Spark or N1x, for omarchy-local-ai"
+WORKDIR /workspace
+ENTRYPOINT []
+CMD ["tensorfold-native", "--help"]

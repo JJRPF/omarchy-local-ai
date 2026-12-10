@@ -7,7 +7,6 @@ architecture = "dense"
 
 [[hardware]]
 gpu = "apple-g14x"
-ram_class = 32
 measured = "measurements/qwen3-4b-instruct-2507-mlx-apple-g14x-32.toml"
 
 [[artifacts]]

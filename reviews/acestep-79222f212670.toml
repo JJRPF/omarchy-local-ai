@@ -1,0 +1,14 @@
+image = "ghcr.io/omacom/omarchy-local-ai/acestep@sha256:79222f2126708456e49f9c29795693084f6a7c9fbb78acd7475eb8e6f2906de9"
+publisher = "Omacom (published by .github/workflows/images.yml as acestep:973517be-74 from images/acestep: ServeurpersoCom/acestep.cpp 973517be with API key patch)"
+reviewer = "Antigravity for David Heinemeier Hansson"
+date = "2026-12-01"
+version = "acestep.cpp 973517be024ff8b6bbd50e0adc9e308ab2ed71b3 + patch 0001 (API key from ACE_API_KEY or --api-key-file), staged onto scratch with Arch Mesa RADV/ANV"
+source = "open (MIT), https://github.com/ServeurpersoCom/acestep.cpp; image recipe images/acestep"
+license_url = "https://raw.githubusercontent.com/ServeurpersoCom/acestep.cpp/973517be024ff8b6bbd50e0adc9e308ab2ed71b3/LICENSE"
+license_sha256 = "43e5610846745c687f675badd848d769c8af0a671604efe45cb1466517fd3ddb"
+checked = [
+  "license: acestep.cpp is MIT (the LICENSE at 973517be hashes as above); ggml is MIT; third-party and Arch package licenses ship under /usr/share/licenses",
+  "build: images/acestep/Containerfile builds ServeurpersoCom/acestep.cpp at commit 973517be024ff8b6bbd50e0adc9e308ab2ed71b3 with patch 0001 on Arch Linux (-DGGML_VULKAN=ON -DGGML_NATIVE=OFF, CI verified zero AVX-512 %zmm instructions), strips ace-server, and stages only ace-server, Arch Mesa RADV/ANV ICDs, vulkan-icd-loader, drirc.d, curl, static busybox and exact shared libs onto scratch (118.6 MB compressed, 4 layers, down from 398.5 MB / 6 layers, sharing L0 sha256:df2aff83cb05 across all 5 Vulkan images); built and published as 973517be-74 by .github/workflows/images.yml (run 46735962132)",
+  "behavior: discovers models under --models and loads them only during song synthesis; carries no weights; requires Authorization: Bearer $ACE_API_KEY on all routes",
+  "acceptance (2026-12-01): pulled anonymously from GHCR and verified under read-only root, tmpfs at /tmp and --network none: ace-server is present with zero AVX-512 instructions, Mesa RADV and ANV ICDs (radeon_icd.json and intel_icd.json) are present, and all shared libraries resolve",
+]

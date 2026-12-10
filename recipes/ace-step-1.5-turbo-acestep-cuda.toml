@@ -5,14 +5,14 @@
 name = "ACE-Step 1.5 Turbo"
 vendor = "ace-step"
 kind = "music"
+vocals = true
 runtime = "acestep-cuda"
 # What a setup downloads: the files the artifacts below pin, not the runtime image.
 download_gib = 7.57
 
 [[hardware]]
 gpu = "nvidia-n1x"
-ram_class = 128
-measured = "measurements/ace-step-1.5-turbo-acestep-cuda-n1x-128.toml"
+measured = "measurements/ace-step-1.5-turbo-acestep-cuda-n1x.toml"
 
 [[artifacts]]
 repo = "Serveurperso/ACE-Step-1.5-GGUF"

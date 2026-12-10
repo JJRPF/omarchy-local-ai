@@ -1,0 +1,61 @@
+# Inkling 2 Small across two DGX Sparks: TensorFold's native server (ajensenwaud/TensorFold PR #4841 at 29b5f938)
+# with MiaAI-Lab's 85 Inkling-2-Small-DGX-Sparks patches (v1.0: EXL3 mcg routed experts, 8-bit dense/head weights,
+# MXFP8 prefill, 1M paged global int4 KV pool, DSpark drafter with CUDA graphs and FP8 global KV, RoCE v2 all-gather,
+# vision, structured output via libtfgrammar.so and patch 0085 stray tool-call rescue), unpacked onto debian:trixie-slim
+# by images/tensorfold-inkling2-small. Both ranks run the same tensorfold-native serve command: rank 0 serves the API
+# and drafts with the checkpoint's DSpark head (--drafter), rank 1 follows on the paired Spark over ConnectX-7 RoCE/NCCL.
+image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-inkling2-small@sha256:4f3ef309124cac95920fac06d2edf732796b9fb1a88c34037f42b3ee32a1dabf"
+tier = "third-party"
+review = "reviews/tensorfold-inkling2-small-4f3ef309124c.toml"
+port = 8888
+command = ["tensorfold-native", "serve", "--no-update-check"]
+listen = { host = "--host", port = "--port" }
+health = { probe = ["curl", "-fsS", "--max-time", "4", "http://127.0.0.1:@PORT@/health"] }
+run = { devices = ["cdi-nvidia", "infiniband"], memlock = "unlimited", network = "fabric", shm_size_gib = 16 }
+# Two DGX Sparks cabled together.
+gpus = ["nvidia-gb10-pair"]
+reserved = ["--host", "--port", "--api-key", "--api-key-file", "--allowed-host", "--allowed-origin", "--learn", "--learn-dir", "--learn-conversations", "--recall", "--recall-dir", "--record", "--dashboard", "--metrics-open", "--speed-up", "--vision-urls", "--chat-template", "TENSORFOLD_API_KEY", "TENSORFOLD_NO_UPDATE_CHECK", "TENSORFOLD_MEMORY_RESERVE_GIB", "HF_HUB_OFFLINE", "HF_TOKEN"]
+
+[inputs]
+model = { positional = true }
+draft = { arg = "--drafter" }
+ctx = { arg = "--context" }
+alias = { arg = "--name" }
+key = { env = "TENSORFOLD_API_KEY" }
+temperature = { arg = "--temperature" }
+top_p = { arg = "--top-p" }
+top_k = { arg = "--top-k" }
+
+[pair]
+nodes = 2
+master_port = 29561
+# Each rank's HOME, where the engine keeps compiled CUDA kernels and checkpoint digests between starts.
+state = "/state"
+
+# MiaAI-Lab's TP=2 settings (scripts/config.sh and scripts/tp4.sh).
+[pair.env]
+HOME = "/state"
+HF_HUB_OFFLINE = "1"
+TENSORFOLD_NO_LIVE = "1"
+CUDA_DEVICE_ORDER = "PCI_BUS_ID"
+TENSORFOLD_MEMORY_RESERVE_GIB = "6"
+TF_INKLING2_RANK = "@RANK@"
+TF_INKLING2_WORLD = "@WORLD@"
+TF_INKLING2_GLOBAL_POOL_TOKENS = "1048576"
+TF_INKLING2_ATTN_FP8 = "1"
+TF_INKLING2_PREFILL_TC = "1"
+TF_INKLING2_DENSE_FP8 = "1"
+TF_INKLING2_HEAD_FP8 = "1"
+TF_INKLING2_LONE_COSTS = "1:32.9,2:39.7,3:45.2,4:50.8,5:55.6,6:61.2,7:66.4,8:71.4"
+TF_INKLING2_SHARED_COSTS = "1:32.9,2:41.6,3:47.4,4:53.0,5:57.7,6:62.3,7:66.7,8:67.5,12:79.0,16:90.0,20:103.0,24:116.0,28:129.0,32:142.0"
+TF_ROCE = "1"
+TF_ROCE_HCA = "@RDMA_DEVICES@"
+TF_ROCE_GID_INDEX = "@GID_INDEX@"
+NCCL_COMM_ID = "@MASTER_ADDR@:@MASTER_PORT@"
+NCCL_P2P_DISABLE = "1"
+NCCL_SHM_DISABLE = "1"
+NCCL_RUNTIME_CONNECT = "1"
+NCCL_CUMEM_ENABLE = "1"
+NCCL_CUMEM_HOST_ENABLE = "0"
+NCCL_MIN_NCHANNELS = "4"
+NCCL_MAX_NCHANNELS = "4"

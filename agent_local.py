@@ -10,9 +10,11 @@ server answers only with the key. See docs/engine.md.
 import argparse
 import concurrent.futures
 import contextlib
+import ctypes
 import fcntl
 import fnmatch
 import hashlib
+import http.client
 import ipaddress
 import itertools
 import json
@@ -22,6 +24,7 @@ import posixpath
 import pty
 import random
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -46,18 +49,30 @@ SECRET = "omarchy-agent-local-key"
 KEY_ENV = "OMARCHY_LOCAL_KEY"
 KEY_PLACEHOLDER = "@OMARCHY_LOCAL_KEY@"
 RESERVE_GIB = 8
+# Recipes left out of the listings and the recommendations: kept for trying by name, or no longer offered.
+HIDDEN_FLAGS = ("experimental", "retired")
+# This engine's own entry script, which the units and detached setups it writes run by path.
+ENGINE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "omarchy-local-ai")
 # How often a setup rewrites its progress for the panel, and the window its speed is averaged over.
 PROGRESS_PUBLISH_SECONDS = 0.5
 PROGRESS_WINDOW_SECONDS = 4
+# Share of a pulled image's compressed size reserved on the bar for unpacking its layers to disk,
+# and the typical wchar-to-compressed ratio used to pace writes within large layers.
+IMAGE_EXTRACT_WEIGHT = 0.4
+IMAGE_UNPACK_RATIO = 3.5
 NOT_ENOUGH_MEMORY = "Not enough memory to start model"
 REBOOT_FOR_GPU_MEMORY = "Reboot to raise the GPU memory limit"
-# The kernel lets a GPU map at most half of RAM. A unified-memory AMD GPU has next to no VRAM of
-# its own, so that is all it can use; use raises the cap to all of RAM but the desktop's reserve,
-# through a kernel parameter in this drop-in that applies at the next boot.
-# The same drop-in Omarchy writes on AMD machines (omarchy-apply-amd-gpu-memory).
+# The kernel lets a GPU map at most half of RAM. A unified-memory AMD or Intel GPU has next to no
+# VRAM of its own, so that is all it can use; use raises the cap to all of RAM but the desktop's
+# reserve, through a kernel parameter in this drop-in that applies at the next boot.
+# The same drop-in Omarchy writes on AMD and Intel machines (omarchy-apply-gpu-memory; before
+# omacom/omarchy#19765, omarchy-apply-amd-gpu-memory), named from when only AMD got it, so a raise
+# already waiting is found whichever wrote it.
 GPU_MEMORY_DROP_IN = "/etc/limine-entry-tool.d/amd-gpu-memory.conf"
 TTM_PAGES_LIMIT = "/sys/module/ttm/parameters/pages_limit"
 GPU_TOO_SMALL = "Not enough GPU memory"
+# What a start reclaims past the model's own need: the kernel keeps its watermarks free.
+RECLAIM_MARGIN_GIB = 2
 # Run as root with the drop-in and the page count. A failed rebuild puts the drop-in back as it
 # was, so the next use rebuilds again rather than finding its value already saved.
 GPU_MEMORY_SCRIPT = r"""
@@ -79,22 +94,45 @@ if ! log=$(limine-mkinitcpio 2>&1) || grep -q 'mkinitcpio failed for kernel' <<<
 fi
 """
 RAM_CLASSES = (16, 24, 32, 36, 48, 64, 96, 128, 192, 256, 512)
+VRAM_CLASSES = (8, 10, 12, 16, 24, 32, 48, 80, 96)
 STANDARD_INPUTS = ("model", "draft", "text_encoder", "vae", "audio_vae", "lora", "ctx", "alias", "key", "temperature", "top_p", "top_k")
 # The files a recipe's artifacts can name, each reaching the server through the runtime input of
 # the same name: the model, and a draft for speculative decoding (text) or the text encoder and
 # VAE a diffusion model needs beside it (image).
 ROLES = ("model", "draft", "text_encoder", "vae", "audio_vae", "lora")
-# What a recipe serves: text (chat completions, for the agents), images, video or music. Agents,
-# overlays, the default model and tailnet sharing only ever see text models.
-KINDS = ("text", "image", "video", "music")
+# What a recipe serves: text (chat completions, for the agents), images, video, music or voice.
+# Agents, overlays, the default model and tailnet sharing only ever see text models.
+KINDS = ("text", "image", "video", "music", "voice")
+# Where best.toml lists each kind's recommendations, in order of preference: the agents' text
+# models, and the models that make pictures, clips, music and speech beside them.
+BEST_FIELDS = {"text": "recipes", "image": "images", "video": "videos", "music": "music", "voice": "voice"}
 # How the engine checks a server it just started answers only with the key: an OpenAI-compatible
 # /v1/models that lists the recipe id, stable-diffusion.cpp's model status reporting ready, or
-# acestep.cpp's list of the models it found.
-APIS = ("openai", "sdcpp", "acestep")
+# acestep.cpp's / sa3-server's / voice-server's list of the models it found.
+APIS = ("openai", "sdcpp", "acestep", "sa3", "voice")
 GFX_FAMILIES = {"gfx1151": "amd-strix-halo", "gfx1150": "amd-strix-point"}
+# Linux UAPI constants from <drm/amdgpu_drm.h> for DRM_IOCTL_AMDGPU_INFO / AMDGPU_INFO_DEV_INFO.
+# DRM_IOCTL_AMDGPU_INFO = _IOW('d', 0x45, struct drm_amdgpu_info [32 bytes]) per asm-generic/ioctl.h
+# (_IOC_WRITE == 1, x86_64/arm64).
+# The kernel sets AMDGPU_IDS_FLAGS_FUSION in drm_amdgpu_info_device.ids_flags (offset 136) iff
+# adev->flags & AMD_IS_APU, distinguishing unified APUs from discrete cards regardless of BIOS UMA size.
+DRM_IOCTL_AMDGPU_INFO = 0x40206445
+AMDGPU_INFO_DEV_INFO = 0x16
+AMDGPU_IDS_FLAGS_OFFSET = 136
+AMDGPU_IDS_FLAGS_FUSION = 0x1
+# Known AMD APU GFX IP targets (exclusively integrated/unified architectures), used as a
+# sysfs-only fallback when the DRM render node ioctl isn't available.
+AMD_APU_GFX = frozenset({
+  "gfx902", "gfx909", "gfx90c",
+  "gfx1033", "gfx1035", "gfx1036",
+  "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153",
+})
+# Unified AMD iGPUs below this Compute Unit count (e.g. 2-CU Radeon 610M / gfx1036) are
+# display-only GPUs that time out under compute workloads and are excluded like Intel's i915.
+MIN_AMD_UNIFIED_CU = 8
 # Intel integrated graphics on the xe kernel driver (Lunar Lake and newer) is a GPU here. Those
 # named by PCI device id keep that name; any other is intel-xe-<device id>.
-INTEL_FAMILIES = {"0xb080": "intel-arc-b390"}
+INTEL_FAMILIES = {"0xb080": "intel-arc-b390", "0x64a0": "intel-arc-140v", "0xe20b": "intel-arc-b580"}
 # What a runtime's `gpus` may name besides a GPU class: every GPU of a vendor.
 VENDORS = ("amd", "apple", "intel", "nvidia")
 # Apple Silicon's GPU on Asahi Linux: unified memory with no VRAM of its own, driven through
@@ -124,7 +162,17 @@ GPU_CLASSES = {"nvidia-n1x": "nvidia-gb10"}
 
 
 def gpu_class(family):
-  return GPU_CLASSES.get(family, family)
+  return GPU_CLASSES.get(family, family) if isinstance(family, str) else family
+
+
+def runtime_is_cpu(runtime):
+  return "cpu" in (runtime or {}).get("gpus", [])
+
+
+def cpu_device(profile):
+  ram = profile["ram_gib"]
+  return {"vendor": "cpu", "family": "cpu", "render_node": "", "vram_gib": 0, "gtt_gib": 0,
+          "unified": True, "memory_gib": ram, "max_memory_gib": ram, "sysfs": ""}
 
 
 def recipe_kind(recipe):
@@ -164,7 +212,7 @@ PAIR_NCCL = ("NCCL_SOCKET_IFNAME", "NCCL_IB_HCA", "NCCL_IB_GID_INDEX")
 
 class LocalError(Exception):
   """A failure with its full explanation, and optionally a one-line reason
-  short enough for the agents panel to show where a model's progress bar was."""
+  short enough for the local models panel to show where a model's progress bar was."""
 
   def __init__(self, message, short=None):
     super().__init__(message)
@@ -183,7 +231,14 @@ def state_dir():
 
 
 def data_dir():
-  return os.path.join(home(), ".local", "share", "omarchy", "agent-local")
+  """Where the model's weights live.
+
+  Omarchy links the user's data tree into its root-owned package directory, so the weights
+  go beside the engine's state when that tree cannot be written."""
+  share = os.path.join(home(), ".local", "share", "omarchy")
+  if os.path.islink(share) and not os.access(os.path.realpath(share), os.W_OK):
+    return os.path.join(state_dir(), "data")
+  return os.path.join(share, "agent-local")
 
 
 def config_dir():
@@ -267,8 +322,41 @@ def gfx_name(version):
   return f"gfx{version // 10000}{(version // 100) % 100:x}{version % 100:x}"
 
 
-def amd_gpus(kfd_root="/sys/class/kfd/kfd/topology/nodes", drm_root="/sys/class/drm"):
+def _amd_drm_is_apu(render_node):
+  """Ask the amdgpu kernel driver via DRM_IOCTL_AMDGPU_INFO whether this render node is an APU.
+  Returns True/False on success, or None if the node can't be opened or queried."""
+  try:
+    fd = os.open(render_node, os.O_RDONLY | os.O_CLOEXEC)
+  except OSError:
+    return None
+  try:
+    buf = ctypes.create_string_buffer(AMDGPU_IDS_FLAGS_OFFSET + 8)
+    req = struct.pack("=QII16x", ctypes.addressof(buf), len(buf), AMDGPU_INFO_DEV_INFO)
+    fcntl.ioctl(fd, DRM_IOCTL_AMDGPU_INFO, req)
+    ids_flags = struct.unpack_from("=Q", buf.raw, AMDGPU_IDS_FLAGS_OFFSET)[0]
+    return bool(ids_flags & AMDGPU_IDS_FLAGS_FUSION)
+  except OSError:
+    return None
+  finally:
+    os.close(fd)
+
+
+def _amd_is_unified(device, render_node, props, gfx, vram):
+  if render_node and _read(os.path.join(device, "vendor")) == "0x1002":
+    fusion = _amd_drm_is_apu(render_node)
+    if fusion is not None:
+      return fusion
+  if int(props.get("cpu_cores_count", "0") or 0) > 0:
+    return True
+  if gfx in AMD_APU_GFX:
+    return True
+  return vram < 4 * 2**30
+
+
+def amd_gpus(kfd_root="/sys/class/kfd/kfd/topology/nodes", drm_root="/sys/class/drm", dev_dri=None):
   gpus = []
+  if dev_dri is None and drm_root == "/sys/class/drm":
+    dev_dri = "/dev/dri"
   try:
     nodes = sorted(os.listdir(kfd_root))
   except OSError:
@@ -284,18 +372,74 @@ def amd_gpus(kfd_root="/sys/class/kfd/kfd/topology/nodes", drm_root="/sys/class/
     vram = int(_read(os.path.join(device, "mem_info_vram_total"), "0") or 0)
     gtt = int(_read(os.path.join(device, "mem_info_gtt_total"), "0") or 0)
     gfx = gfx_name(version)
-    gpus.append({
+    render_node = os.path.join(dev_dri, render) if dev_dri else None
+    unified = _amd_is_unified(device, render_node, props, gfx, vram)
+    simd_count = int(props.get("simd_count", "0") or 0)
+    simd_per_cu = int(props.get("simd_per_cu", "0") or 0)
+    cus = simd_count // simd_per_cu if simd_count and simd_per_cu else 0
+    if unified and 0 < cus < MIN_AMD_UNIFIED_CU:
+      continue
+    card = {
       "vendor": "amd",
       "family": GFX_FAMILIES.get(gfx, f"amd-{gfx}"),
       "gfx": gfx,
       "render_node": f"/dev/dri/{render}",
       "vram_gib": round(gib(vram), 2),
       "gtt_gib": round(gib(gtt), 2),
-      "unified": vram < 4 * 2**30,
-      "memory_gib": round(gib(vram + gtt), 2),
+      "unified": unified,
+      "memory_gib": round(gib(vram + gtt if unified else vram), 2),
       "sysfs": device,
-    })
+    }
+    if not unified:
+      # A discrete card holds a model in its own VRAM, like a discrete NVIDIA card: what spills
+      # into GTT runs from system RAM over PCIe, too slow to count, so VRAM is all it addresses.
+      card.update({
+        "memory_gib": card["vram_gib"],
+        "max_memory_gib": card["vram_gib"],
+        "vram_class": vram_class(card["vram_gib"]),
+        "pdev": os.path.basename(os.path.realpath(device)),
+      })
+    gpus.append(card)
   return gpus
+
+
+# xe's DRM_IOCTL_XE_DEVICE_QUERY (_IOWR('d', 0x40), a 40-byte struct drm_xe_device_query) asking for
+# DRM_XE_DEVICE_QUERY_MEM_REGIONS: each region is 88 bytes, VRAM being memory class 1. It needs no
+# privilege, and is the only place xe gives a card's VRAM size: sysfs has none, and BAR 2 is the
+# resizable BAR's size, not the memory's.
+XE_DEVICE_QUERY = (3 << 30) | (40 << 16) | (ord("d") << 8) | 0x40
+XE_QUERY_MEM_REGIONS = 1
+XE_MEM_REGION_VRAM = 1
+
+
+def xe_vram(render_node):
+  """(total, used) bytes of an xe card's VRAM, from the driver's memory-region query, or None."""
+  try:
+    fd = os.open(render_node, os.O_RDWR | os.O_CLOEXEC)
+  except OSError:
+    return None
+  try:
+    head = bytearray(struct.pack("<QIIQQQ", 0, XE_QUERY_MEM_REGIONS, 0, 0, 0, 0))
+    fcntl.ioctl(fd, XE_DEVICE_QUERY, head)
+    size = struct.unpack_from("<QII", head)[2]
+    if size < 8:
+      return None
+    buffer = ctypes.create_string_buffer(size)
+    fcntl.ioctl(fd, XE_DEVICE_QUERY, bytearray(struct.pack("<QIIQQQ", 0, XE_QUERY_MEM_REGIONS, size, ctypes.addressof(buffer), 0, 0)))
+    data = buffer.raw
+  except OSError:
+    return None
+  finally:
+    os.close(fd)
+  total = used = 0
+  for index in range(struct.unpack_from("<I", data)[0]):
+    if 8 + (index + 1) * 88 > len(data):
+      break
+    mem_class, _, _, region_total, region_used = struct.unpack_from("<HHIQQ", data, 8 + index * 88)
+    if mem_class == XE_MEM_REGION_VRAM:
+      total += region_total
+      used += region_used
+  return (total, used) if total else None
 
 
 def intel_gpus(ram_gib, drm_root="/sys/class/drm"):
@@ -313,10 +457,32 @@ def intel_gpus(ram_gib, drm_root="/sys/class/drm"):
     pci_id = _read(os.path.join(device, "device"))
     # Integrated graphics is always the device at 00:02.0; an Arc card has memory of its own.
     # The older i915 driver's GPUs are left out: too slow for the models to be worth it.
-    if (_read(os.path.join(device, "vendor")) != "0x8086" or not pci_id or os.path.basename(os.path.realpath(device)) != "0000:00:02.0"
+    if (_read(os.path.join(device, "vendor")) != "0x8086" or not pci_id
         or os.path.basename(os.path.realpath(os.path.join(device, "driver"))) != "xe"):
       continue
     family = INTEL_FAMILIES.get(pci_id, f"intel-xe-{pci_id.removeprefix('0x')}")
+    address = os.path.basename(os.path.realpath(device))
+    if address != "0000:00:02.0":
+      # An Arc card holds a model in its own VRAM, judged like any discrete card; one whose
+      # memory xe won't report is left out.
+      vram = xe_vram(f"/dev/dri/{render}")
+      if not vram:
+        continue
+      vram_gib = round(gib(vram[0]), 2)
+      gpus.append({
+        "vendor": "intel",
+        "family": family,
+        "render_node": f"/dev/dri/{render}",
+        "vram_gib": vram_gib,
+        "gtt_gib": 0,
+        "unified": False,
+        "memory_gib": vram_gib,
+        "max_memory_gib": vram_gib,
+        "vram_class": vram_class(vram_gib),
+        "pdev": address,
+        "sysfs": "",
+      })
+      continue
     gpus.append({
       "vendor": "intel",
       "family": family,
@@ -402,16 +568,136 @@ def apple_memory_max_bytes(variant, gpu):
   return int(min(limit_gib, heap_gib) * 2**30) // 2**20 * 2**20
 
 
+def vram_class(vram_gib):
+  for size in VRAM_CLASSES:
+    if vram_gib <= size + 0.5:
+      return size
+  return VRAM_CLASSES[-1]
+
+
+def nvidia_family(name):
+  tokens = [tok for tok in re.sub(r"[^a-z0-9]+", " ", name.lower()).split()
+            if tok not in ("nvidia", "geforce", "gpu", "max", "q")]
+  merged = []
+  i = 0
+  while i < len(tokens):
+    if i + 1 < len(tokens) and tokens[i] in ("rtx", "gtx", "a", "l", "h", "b", "t") and tokens[i + 1][0].isdigit():
+      merged.append(tokens[i] + tokens[i + 1])
+      i += 2
+    else:
+      merged.append(tokens[i])
+      i += 1
+  return f"nvidia-{'-'.join(merged) or 'gpu'}"
+
+
+def _nvidia_smi(query, device=None):
+  argv = ["nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader,nounits"]
+  if device is not None:
+    argv += ["-i", str(device)]
+  try:
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+  except (OSError, subprocess.SubprocessError):
+    return []
+  if result.returncode != 0:
+    return []
+  return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def nvidia_gpus():
+  gpus = []
+  for line in _nvidia_smi("index,name,memory.total,compute_cap,uuid"):
+    parts = [part.strip() for part in line.split(",")]
+    if len(parts) < 5:
+      continue
+    index, name, total_mib, compute_cap, uuid = parts[:5]
+    try:
+      vram_gib = round(float(total_mib) / 1024, 2)
+    except ValueError:
+      continue
+    if vram_gib <= 0:
+      continue
+    gpus.append({
+      "vendor": "nvidia",
+      "family": nvidia_family(name),
+      "render_node": "",
+      "vram_gib": vram_gib,
+      "gtt_gib": 0,
+      "unified": False,
+      "memory_gib": vram_gib,
+      "max_memory_gib": vram_gib,
+      "vram_class": vram_class(vram_gib),
+      "compute_cap": compute_cap,
+      "nvidia_index": index,
+      "nvidia_uuid": uuid,
+      "sysfs": "",
+    })
+  return gpus
+
+
+def gpu_rank(gpu):
+  """Ordering key for GPU selection: pairs outrank single nodes, discrete GPUs outrank
+  integrated ones (whose GTT share of system RAM can exceed a card's VRAM), and larger
+  memory wins ties."""
+  return (gpu.get("nodes", 1), 0 if gpu.get("unified") else 1, gpu["memory_gib"])
+
+
+def discrete_gpu(gpu):
+  """A card with its own VRAM, a discrete NVIDIA, AMD or Intel GPU: its weights live apart from host RAM."""
+  return gpu.get("vendor") in ("nvidia", "amd", "intel") and not gpu.get("unified", True)
+
+
+def discrete_variant(variant):
+  """A variant sized for a discrete GPU: on unified memory the GPU's share is RAM, so a variant
+  for it holds peak_ram_gib >= peak_gpu_gib, and one that needs less RAM than GPU memory can
+  only be one whose weights sit in a card's own VRAM."""
+  return variant["peak_ram_gib"] < variant["peak_gpu_gib"]
+
+
+def gpu_memory_class(profile, gpu):
+  if not gpu.get("unified") and gpu.get("vram_class") is not None:
+    return ("vram_class", gpu["vram_class"])
+  return ("ram_class", profile["ram_class"])
+
+
+def entry_memory_class(entry):
+  if not isinstance(entry, dict):
+    return None
+  has_ram = "ram_class" in entry
+  has_vram = "vram_class" in entry
+  if has_ram == has_vram:
+    return None
+  if has_ram:
+    return ("ram_class", entry["ram_class"]) if entry["ram_class"] in RAM_CLASSES else None
+  return ("vram_class", entry["vram_class"]) if entry["vram_class"] in VRAM_CLASSES else None
+
+
+def gpu_memory_label(profile, gpu):
+  kind, size = gpu_memory_class(profile, gpu)
+  return f"{size} GB VRAM" if kind == "vram_class" else f"{size} GB"
+
+
+def _uma_vram_gib(gpu):
+  """BIOS-carved UMA VRAM excluded from Linux MemTotal (unified AMD APUs only)."""
+  if gpu and gpu.get("vendor") == "amd" and gpu.get("unified"):
+    return gpu.get("vram_gib", 0)
+  return 0
+
+
 def gpu_memory_ceiling_gib(gpu, ram_gib):
-  """The most memory this GPU can be given to address: a unified AMD GPU's cap can rise to all of
-  RAM but the desktop's reserve, any other GPU has what it has."""
+  """The most memory this GPU can be given to address: a unified AMD GPU's cap can rise to its
+  BIOS UMA carve-out plus all of Linux-visible RAM but the desktop's reserve (since BIOS carves
+  UMA VRAM out before Linux computes MemTotal, so vram_gib and GTT are disjoint), an Intel one's
+  to the three quarters Mesa lets it address (xe sizes its own share at all of RAM, so the
+  kernel's page limit is all that holds it lower), any other GPU has what it has."""
   if gpu["vendor"] == "amd" and gpu.get("unified"):
-    return round(max(gpu["memory_gib"], ram_gib - RESERVE_GIB), 2)
+    return round(max(gpu["memory_gib"], _uma_vram_gib(gpu) + max(0, ram_gib - RESERVE_GIB)), 2)
+  if gpu["vendor"] == "intel" and gpu.get("unified"):
+    return round(max(gpu["memory_gib"], min(ram_gib * INTEL_MEMORY_SHARE, ram_gib - RESERVE_GIB)), 2)
   return gpu["memory_gib"]
 
 
 def gpu_pages_limit(ram_bytes):
-  return (ram_bytes - RESERVE_GIB * 2**30) // os.sysconf("SC_PAGE_SIZE")
+  return max(0, ram_bytes - RESERVE_GIB * 2**30) // os.sysconf("SC_PAGE_SIZE")
 
 
 def pending_pages_limit():
@@ -421,39 +707,43 @@ def pending_pages_limit():
 
 def gpu_memory_pending(variant, gpu):
   """Whether a raised cap waits for the next boot, and covers the variant once it applies."""
-  if gpu["vendor"] != "amd":
+  # Apple's unified memory has no TTM page limit to raise.
+  if not gpu.get("unified") or gpu["vendor"] == "apple":
     return False
   pending = pending_pages_limit()
   current = int(_read(TTM_PAGES_LIMIT, "0") or 0)
-  return pending > current and gib(pending * os.sysconf("SC_PAGE_SIZE")) + gpu.get("vram_gib", 0) >= variant["peak_gpu_gib"]
+  return pending > current and gib(pending * os.sysconf("SC_PAGE_SIZE")) + _uma_vram_gib(gpu) >= variant["peak_gpu_gib"]
 
 
 def gpu_short_error(variant, gpu):
   """Why a variant can't start on what the GPU addresses now: a reboot when a raised cap is
   waiting for it, otherwise the shortfall, and that use raises the cap where it can."""
   if gpu_memory_pending(variant, gpu):
-    return LocalError(f"the GPU addresses {gpu['memory_gib']:.0f} GiB and the model needs {variant['peak_gpu_gib']:g}, until a reboot raises its memory limit",
+    return LocalError(f"the GPU addresses {gpu['memory_gib']:.1f} GiB and the model needs {variant['peak_gpu_gib']:g}, until a reboot raises its memory limit",
                       short=REBOOT_FOR_GPU_MEMORY)
-  hint = "; omarchy agent local use raises its memory limit" if variant["peak_gpu_gib"] <= gpu.get("max_memory_gib", gpu["memory_gib"]) else ""
-  return LocalError(f"the GPU addresses {gpu['memory_gib']:.0f} GiB and the model needs {variant['peak_gpu_gib']:g}{hint}", short=GPU_TOO_SMALL)
+  hint = "; omarchy models use raises its memory limit" if variant["peak_gpu_gib"] <= gpu.get("max_memory_gib", gpu["memory_gib"]) else ""
+  return LocalError(f"the GPU addresses {gpu['memory_gib']:.1f} GiB and the model needs {variant['peak_gpu_gib']:g}{hint}", short=GPU_TOO_SMALL)
 
 
 def raise_gpu_memory(variant, gpu, detach=False):
-  """Raises a unified AMD GPU's memory cap when the variant needs more than the GPU addresses now.
+  """Raises a unified GPU's memory cap when the variant needs more than the GPU addresses now.
   It applies at the next boot, so the model starts once the machine has rebooted. The panel's
   setup has no terminal for sudo, so polkit asks for the password instead."""
+  if variant["peak_gpu_gib"] <= 0 or gpu["vendor"] == "cpu":
+    return
   if variant["peak_gpu_gib"] <= gpu["memory_gib"] or variant["peak_gpu_gib"] > gpu.get("max_memory_gib", gpu["memory_gib"]):
     return
   pages = gpu_pages_limit(meminfo().get("MemTotal", 0))
+  limit_gib = gib(pages * os.sysconf("SC_PAGE_SIZE")) + _uma_vram_gib(gpu)
   if int(_read(TTM_PAGES_LIMIT, "0") or 0) >= pages:
-    raise LocalError(f"The kernel already lets the GPU map {gib(pages * os.sysconf('SC_PAGE_SIZE')):.0f} GiB, but it addresses {gpu['memory_gib']:.0f}: "
-                     "amdgpu.gttsize on the kernel command line may be holding it lower")
+    hint = ": amdgpu.gttsize on the kernel command line may be holding it lower" if gpu["vendor"] == "amd" else ""
+    raise LocalError(f"The kernel already lets the GPU map {limit_gib:.1f} GiB, but it addresses {gpu['memory_gib']:.1f}{hint}")
   if pending_pages_limit() >= pages:
     return
   if not shutil.which("limine-mkinitcpio"):
-    raise LocalError(f"The model needs {variant['peak_gpu_gib']:g} GiB of GPU-addressable memory and the kernel lets this GPU map {gpu['memory_gib']:.0f}. "
+    raise LocalError(f"The model needs {variant['peak_gpu_gib']:g} GiB of GPU-addressable memory and the kernel lets this GPU map {gpu['memory_gib']:.1f}. "
                      f"Add ttm.pages_limit={pages} to the kernel command line and reboot.")
-  say(f"Raising the GPU memory limit to {gib(pages * os.sysconf('SC_PAGE_SIZE')):.0f} GiB from the next boot, which rebuilds the boot image")
+  say(f"Raising the GPU memory limit to {limit_gib:.0f} GiB from the next boot, which rebuilds the boot image")
   argv = ["pkexec" if detach else "sudo", "/usr/bin/bash", "-c", GPU_MEMORY_SCRIPT, "omarchy-local-ai", GPU_MEMORY_DROP_IN, str(pages)]
   status = subprocess.run(argv).returncode
   if detach and status == 126:
@@ -478,11 +768,18 @@ def machine_profile():
   gpus = amd_gpus()
   for gpu in gpus:
     gpu["max_memory_gib"] = gpu_memory_ceiling_gib(gpu, ram)
-  gpus += intel_gpus(ram)
-  gpus += apple_gpus(ram)
+  for gpu in intel_gpus(ram):
+    gpu["max_memory_gib"] = gpu_memory_ceiling_gib(gpu, ram)
+    gpus.append(gpu)
+  for gpu in apple_gpus(ram):
+    gpu["max_memory_gib"] = gpu_memory_ceiling_gib(gpu, ram)
+    gpus.append(gpu)
   if platform in NVIDIA_UNIFIED_FAMILIES:
     gpus.append({"vendor": "nvidia", "family": NVIDIA_UNIFIED_FAMILIES[platform], "render_node": "", "vram_gib": 0, "gtt_gib": 0, "unified": True, "memory_gib": round(ram, 2), "sysfs": ""})
-  profile = {"platform": platform, "ram_gib": round(ram, 2), "ram_class": ram_class(ram), "gpus": gpus}
+  else:
+    gpus.extend(nvidia_gpus())
+  uma_vram = sum(_uma_vram_gib(gpu) for gpu in gpus)
+  profile = {"platform": platform, "ram_gib": round(ram, 2), "ram_class": ram_class(ram + uma_vram), "gpus": gpus}
   pair = cached_pair(profile)
   if pair:
     local = next(gpu for gpu in gpus if gpu["family"] in PAIR_FAMILIES)
@@ -493,35 +790,51 @@ def machine_profile():
 
 
 def choose_gpu(profile, family=None):
+  if family == "cpu":
+    return cpu_device(profile)
   gpus = profile["gpus"]
   if family:
     matches = [gpu for gpu in gpus if gpu["family"] == family]
     if not matches:
       raise LocalError(f"No {family} GPU on this machine (found: {', '.join(g['family'] for g in gpus) or 'none'})")
-    return max(matches, key=lambda gpu: gpu["memory_gib"])
+    return max(matches, key=gpu_rank)
   if not gpus:
     raise LocalError("No supported GPU found on this machine")
-  # A pair outranks its own single node, whose memory per node it shares.
-  rank = lambda gpu: (gpu.get("nodes", 1), gpu["memory_gib"])
-  best = max(gpus, key=rank)
-  rivals = {gpu["family"] for gpu in gpus if rank(gpu) == rank(best)}
+  best = max(gpus, key=gpu_rank)
+  rivals = {gpu["family"] for gpu in gpus if gpu_rank(gpu) == gpu_rank(best)}
   if len(rivals) > 1:
     raise LocalError(f"Several GPU families tie for the most memory ({', '.join(sorted(rivals))}); choose one with --gpu")
   return best
 
 
-def recipe_gpu(profile, recipe, family=None, runtime=None):
+def recipe_gpu(profile, recipe, family=None, runtime=None, ctx=None):
   """The GPU a recipe runs on here: the one named, else the best of this machine's GPUs its
-  runtime runs on (a pair machine still runs single-node recipes on its own GPU)."""
+  runtime runs on that fits a variant (a pair machine still runs single-node recipes on its own
+  GPU, a CPU runtime runs on CPU even without a supported GPU, and when none fits it falls back
+  to the highest-ranked matching GPU so the caller reports that shortfall)."""
   if family:
     return choose_gpu(profile, family)
   if runtime is not None:
+    if runtime_is_cpu(runtime):
+      return cpu_device(profile)
     matches = [gpu for gpu in profile["gpus"] if runtime_supports(runtime, gpu)]
   else:
     measured = {hw.get("gpu") for hw in recipe.get("hardware", [])}
     matches = [gpu for gpu in profile["gpus"] if gpu["family"] in measured]
+    if not matches and "cpu" in measured:
+      return cpu_device(profile)
   if matches:
-    return max(matches, key=lambda gpu: (gpu.get("nodes", 1), gpu["memory_gib"]))
+    if recipe.get("variant"):
+      fitting = []
+      for gpu in matches:
+        try:
+          if pick_variant(recipe, profile, gpu, ctx)[0] is not None:
+            fitting.append(gpu)
+        except LocalError:
+          pass
+      if fitting:
+        return max(fitting, key=gpu_rank)
+    return max(matches, key=gpu_rank)
   return choose_gpu(profile)
 
 
@@ -615,10 +928,29 @@ def ports():
     if carrier and os.path.isdir(f"/sys/class/net/{dev}/device/infiniband"):
       found[dev] = [f"{a['local']}/{a['prefixlen']}" for a in link.get("addr_info", []) if a.get("family") == "inet"]
   return found
+def reclaim_files(size):
+  """Asks the kernel to reclaim size bytes of file pages from this user's cgroups, which hold
+  the models and their weights, through the memory.reclaim the user owns. swappiness=0 keeps it
+  to file pages, so no app is swapped into zram for it; an older kernel without that key refuses
+  the write, and nothing is reclaimed. Whether it reclaimed all of it."""
+  uid = os.getuid()
+  try:
+    with open(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/memory.reclaim", "w") as file:
+      file.write(f"{int(size)} swappiness=0")
+    return True
+  except OSError:
+    return False
 def node():
   name = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True).stdout.strip()
   mem = {line.split(":")[0]: int(line.split()[1]) * 1024 for line in open("/proc/meminfo") if line.split()[1:2]}
-  return {"gpu": name, "ram_total": mem.get("MemTotal", 0), "ram_available": mem.get("MemAvailable", 0), "home": os.path.expanduser("~"), "host": os.uname().nodename}
+  return {"gpu": name, "ram_total": mem.get("MemTotal", 0), "ram_available": mem.get("MemAvailable", 0),
+          "ram_free": mem.get("MemFree", 0) + mem.get("GPUReclaim", 0), "home": os.path.expanduser("~"), "host": os.uname().nodename}
+def data_dir():
+  home = os.path.expanduser("~")
+  share = os.path.join(home, ".local", "share", "omarchy")
+  if os.path.islink(share) and not os.access(os.path.realpath(share), os.W_OK):
+    return os.path.join(home, ".local", "state", "omarchy", "agent-local", "data")
+  return os.path.join(share, "agent-local")
 '''
 
 
@@ -759,19 +1091,31 @@ def validate_runtime(rid, runtime, root=None):
           for field in ("publisher", "reviewer", "date", "license_url", "license_sha256", "checked"):
             if not data.get(field):
               errors.append(f"{where}.review: missing {field}")
-        except tomllib.TOMLDecodeError as error:
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
           errors.append(f"{where}.review: {error}")
-  # The GPUs its image works on, each a vendor or a GPU class, and only what its devices reach:
-  # an NVIDIA GPU through CDI, an AMD, Intel or Apple one through the render node.
+  # The GPUs its image works on, each a vendor or a GPU class (or ["cpu"] for CPU-only runtimes),
+  # and only what its devices reach: an NVIDIA GPU through CDI, an AMD, Intel or Apple one through
+  # the render node, CPU with no GPU devices.
   gpus = runtime.get("gpus")
-  devices = runtime.get("run", {}).get("devices", []) if isinstance(runtime.get("run"), dict) else []
-  if not isinstance(gpus, list) or not gpus or not all(isinstance(g, str) and (g in VENDORS or any(g.startswith(f"{v}-") for v in VENDORS)) for g in gpus):
-    errors.append(f"{where}.gpus: must list the vendors ({', '.join(VENDORS)}) or GPU classes (such as amd-strix-halo) its image works on")
+  devices = runtime["run"].get("devices", []) if isinstance(runtime.get("run"), dict) else []
+  devices = devices if isinstance(devices, list) else []
+  if gpus == ["cpu"]:
+    if devices:
+      errors.append(f"{where}.gpus: cpu can't use GPU devices {devices}")
+  elif not isinstance(gpus, list) or not gpus or not all(isinstance(g, str) and (g in VENDORS or any(g.startswith(f"{v}-") for v in VENDORS)) for g in gpus):
+    errors.append(f"{where}.gpus: must list the vendors ({', '.join(VENDORS)}), GPU classes (such as amd-strix-halo), or ['cpu']")
   else:
     for entry in gpus:
       vendor = entry.split("-")[0]
       if (vendor == "nvidia") != ("cdi-nvidia" in devices) or (vendor != "nvidia" and "render" not in devices) or (vendor in ("intel", "apple") and "kfd" in devices):
         errors.append(f"{where}.gpus: {entry} can't be reached through devices {devices}")
+  if "compute_caps" in runtime:
+    caps = runtime["compute_caps"]
+    if (not isinstance(caps, list) or not caps
+        or not all(isinstance(c, str) and _parse_compute_cap(c[:-1] if c.endswith("+") else c) is not None for c in caps)):
+      errors.append(f"{where}.compute_caps: must be a non-empty list of compute capabilities like '8.6' or '12.0+'")
+    elif "cdi-nvidia" not in devices:
+      errors.append(f"{where}.compute_caps: only applies to NVIDIA runtimes using cdi-nvidia")
   port = runtime.get("port")
   if not isinstance(port, int) or not 1 <= port <= 65535:
     errors.append(f"{where}.port: must be 1-65535")
@@ -835,10 +1179,12 @@ def validate_runtime(rid, runtime, root=None):
       if name != "model" or target is not True:
         errors.append(f"{where}.inputs.{name}: only the model can be positional, as {{ positional = true }}")
       continue
-    if kind == "env" and not ENV_RE.match(str(target)):
+    if kind == "env" and not (isinstance(target, str) and ENV_RE.match(target)):
       errors.append(f"{where}.inputs.{name}: bad environment variable name")
-    if kind == "arg" and not ARG_RE.match(str(target)):
+      continue
+    if kind == "arg" and not (isinstance(target, str) and ARG_RE.match(target)):
       errors.append(f"{where}.inputs.{name}: bad argument name")
+      continue
     if (kind, target) in targets:
       errors.append(f"{where}.inputs.{name}: same target as {targets[(kind, target)]}")
     targets[(kind, target)] = name
@@ -924,27 +1270,31 @@ def validate_pair_runtime(where, runtime, run):
       if not ENV_RE.match(key) or key == KEY_ENV or key in PAIR_NCCL:
         errors.append(f"{where}.pair.{name}.{key}: not an allowed variable name ({', '.join(PAIR_NCCL)} are the engine's)")
       _safe_string(value, f"{where}.pair.{name}.{key}", errors)
+  command = runtime.get("command", [])
+  reserved = runtime.get("reserved", [])
   listen = runtime.get("listen")
   if not (isinstance(listen, dict) and set(listen) == {"host", "port"} and all(isinstance(v, str) and ARG_RE.match(v) for v in listen.values())):
     errors.append(f"{where}.listen: a host-network runtime names its bind flags, as {{ host = '--host', port = '--port' }}")
-  elif any(flag in runtime.get("command", []) for flag in listen.values()):
+  elif isinstance(command, list) and any(flag in command for flag in listen.values()):
     errors.append(f"{where}.command: the engine sets {', '.join(listen.values())} itself")
-  elif not all(flag in runtime.get("reserved", []) for flag in listen.values()):
+  elif not (isinstance(reserved, list) and all(flag in reserved for flag in listen.values())):
     errors.append(f"{where}.reserved: must reserve {', '.join(listen.values())}")
   return errors
 
 
 ARCHITECTURES = ("dense", "moe")
 INPUTS = ("text", "image")
+# OpenAI's reasoning efforts, weakest first.
+REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 
-def validate_recipe(rid, recipe, runtimes, root=None):
+def validate_recipe(rid, recipe, runtimes, root=None, invalid_runtimes=()):
   errors = []
   where = f"recipes/{rid}"
   if not ID_RE.match(rid):
     errors.append(f"{where}: id must match {ID_RE.pattern}")
   _safe_string(recipe.get("name"), f"{where}.name", errors)
-  # The model maker, naming the logo the agents panel shows (assets/<vendor>.svg).
+  # The model maker, naming the logo the local models panel shows (assets/<vendor>.svg).
   if "vendor" in recipe and not (isinstance(recipe["vendor"], str) and ID_RE.match(recipe["vendor"])):
     errors.append(f"{where}.vendor: must match {ID_RE.pattern}")
   kind = recipe_kind(recipe)
@@ -954,6 +1304,16 @@ def validate_recipe(rid, recipe, runtimes, root=None):
   # rather than redrawing it from a description.
   if "edit" in recipe and (not isinstance(recipe["edit"], bool) or kind != "image"):
     errors.append(f"{where}.edit: true or false, for image models only")
+  # Whether a music model sings with lyrics; omitted means true.
+  if "vocals" in recipe and (not isinstance(recipe["vocals"], bool) or kind != "music"):
+    errors.append(f"{where}.vocals: true or false, for music models only")
+  # A model kept for trying by name (experimental) or no longer offered (retired): out of the
+  # listings until it's set up, and never recommended.
+  for flag in HIDDEN_FLAGS:
+    if flag in recipe and not isinstance(recipe[flag], bool):
+      errors.append(f"{where}.{flag}: true or false")
+  if all(recipe.get(flag) is True for flag in HIDDEN_FLAGS):
+    errors.append(f"{where}: experimental or retired, not both")
   # What a setup downloads, for a first-run screen to say before it starts.
   if "download_gib" in recipe and (not isinstance(recipe["download_gib"], (int, float)) or isinstance(recipe["download_gib"], bool)
                                    or not math.isfinite(recipe["download_gib"]) or recipe["download_gib"] <= 0):
@@ -966,8 +1326,11 @@ def validate_recipe(rid, recipe, runtimes, root=None):
   if "input" in recipe and not (isinstance(recipe["input"], list) and "text" in recipe["input"] and all(item in INPUTS for item in recipe["input"]) and len(set(recipe["input"])) == len(recipe["input"])):
     errors.append(f"{where}.input: must list text and optionally image")
   runtime_id = recipe.get("runtime")
-  runtime = runtimes.get(runtime_id)
-  if runtime is None:
+  runtime = runtimes.get(runtime_id) if isinstance(runtime_id, str) else None
+  if isinstance(runtime_id, str) and runtime_id in invalid_runtimes:
+    errors.append(f"{where}.runtime: runtime '{runtime_id}' doesn't validate")
+    runtime = {}
+  elif runtime is None:
     errors.append(f"{where}.runtime: unknown runtime '{runtime_id}'")
     runtime = {}
   inputs = runtime.get("inputs", {})
@@ -975,10 +1338,23 @@ def validate_recipe(rid, recipe, runtimes, root=None):
   if not isinstance(hardware, list) or not hardware:
     errors.append(f"{where}.hardware: needs at least one [[hardware]] entry")
     hardware = []
+  seen_hw = set()
   for index, entry in enumerate(hardware):
-    if not isinstance(entry, dict) or not isinstance(entry.get("gpu"), str) or entry.get("ram_class") not in RAM_CLASSES:
-      errors.append(f"{where}.hardware[{index}]: needs gpu and ram_class (one of {RAM_CLASSES})")
+    if not isinstance(entry, dict):
+      errors.append(f"{where}.hardware[{index}]: must be a table")
       continue
+    if "ram_class" in entry:
+      errors.append(f"{where}.hardware[{index}].ram_class: measurements are per chip, not per RAM class")
+    if "vram_class" in entry:
+      errors.append(f"{where}.hardware[{index}].vram_class: measurements are per chip, not per VRAM class")
+    if not _safe_string(entry.get("gpu"), f"{where}.hardware[{index}].gpu", errors):
+      continue
+    if "platform" in entry and not _safe_string(entry.get("platform"), f"{where}.hardware[{index}].platform", errors):
+      continue
+    hw_key = (entry["gpu"], entry.get("platform"))
+    if hw_key in seen_hw:
+      errors.append(f"{where}.hardware[{index}]: duplicate measurement for {entry['gpu']}")
+    seen_hw.add(hw_key)
     measured = entry.get("measured")
     if _safe_relpath(measured, f"{where}.hardware[{index}].measured", errors) and root and not os.path.isfile(os.path.join(root, measured)):
       errors.append(f"{where}.hardware[{index}].measured: {measured} is missing")
@@ -1001,8 +1377,7 @@ def validate_recipe(rid, recipe, runtimes, root=None):
     if not isinstance(files, list) or not files:
       errors.append(f"{at}.files: must be a non-empty list")
       files = []
-    for findex, pattern in enumerate(files):
-      _safe_relpath(pattern, f"{at}.files[{findex}]", errors, glob=True)
+    files = [pattern for findex, pattern in enumerate(files) if _safe_relpath(pattern, f"{at}.files[{findex}]", errors, glob=True)]
     if "dest" in artifact:
       _safe_relpath(artifact["dest"], f"{at}.dest", errors)
     for role in ROLES:
@@ -1039,9 +1414,12 @@ def validate_recipe(rid, recipe, runtimes, root=None):
     if ("ctx" in variant or kind == "text") and (not isinstance(variant.get("ctx"), int) or variant["ctx"] <= 0):
       errors.append(f"{at}.ctx: must be a positive integer")
       continue
-    for field in ("peak_ram_gib", "peak_gpu_gib"):
-      if not isinstance(variant.get(field), (int, float)) or variant[field] <= 0:
-        errors.append(f"{at}.{field}: must be a positive number")
+    if not isinstance(variant.get("peak_ram_gib"), (int, float)) or isinstance(variant.get("peak_ram_gib"), bool) or variant["peak_ram_gib"] <= 0:
+      errors.append(f"{at}.peak_ram_gib: must be a positive number")
+    cpu_rt = runtime_is_cpu(runtime) or not runtime
+    if (not isinstance(variant.get("peak_gpu_gib"), (int, float)) or isinstance(variant.get("peak_gpu_gib"), bool)
+        or (variant["peak_gpu_gib"] < 0 if cpu_rt else variant["peak_gpu_gib"] <= 0)):
+      errors.append(f"{at}.peak_gpu_gib: must be a {'non-negative' if cpu_rt else 'positive'} number")
     if variant.get("ctx") and runtime and "ctx" not in inputs:
       errors.append(f"{at}: runtime '{runtime_id}' has no ctx input")
   # A video model's clip lengths: the longest it makes, and how its GPU peak grows with the clip,
@@ -1055,6 +1433,12 @@ def validate_recipe(rid, recipe, runtimes, root=None):
         value = video.get(field, 24 if field == "fps" else None)
         if not isinstance(value, number) or isinstance(value, bool) or value <= 0:
           errors.append(f"{where}.video.{field}: must be a positive number")
+  # The reasoning efforts the model's chat template takes, for one that refuses the rest: an agent
+  # that sends another gets a 400, so the overlays send the nearest one it takes instead.
+  if "reasoning_efforts" in recipe:
+    efforts = recipe["reasoning_efforts"]
+    if kind != "text" or not isinstance(efforts, list) or not efforts or len(set(map(str, efforts))) != len(efforts) or any(effort not in REASONING_EFFORTS for effort in efforts):
+      errors.append(f"{where}.reasoning_efforts: must list some of {', '.join(REASONING_EFFORTS)}, for text models only")
   sampling = recipe.get("sampling", {})
   if not isinstance(sampling, dict):
     errors.append(f"{where}.sampling: must be a table")
@@ -1111,40 +1495,53 @@ def validate_best(best, recipes):
     if not isinstance(entry, dict):
       errors.append(f"{where}: must be a table")
       continue
-    if entry.get("ram_class") not in RAM_CLASSES:
-      errors.append(f"{where}.ram_class: must be one of {RAM_CLASSES}")
+    mem_class = entry_memory_class(entry)
+    if mem_class is None:
+      errors.append(f"{where}: needs exactly one of ram_class ({RAM_CLASSES}) or vram_class ({VRAM_CLASSES})")
     if not _safe_string(entry.get("gpu"), f"{where}.gpu", errors):
       continue
     if "platform" in entry:
-      errors.append(f"{where}.platform: not a class selector; use gpu and ram_class")
-    selectors = (gpu_class(entry.get("gpu")), entry.get("ram_class"))
+      errors.append(f"{where}.platform: not a class selector; use gpu and ram_class or vram_class")
+    selectors = (gpu_class(entry.get("gpu")), mem_class)
     if selectors in seen:
       errors.append(f"{where}: same selectors as class[{seen[selectors]}]")
     seen[selectors] = index
+    # A machine too small for any text model can still be recommended pictures, clips or music,
+    # so a class needs a list of some kind, not necessarily text.
     names = entry.get("recipes", [])
-    if not isinstance(names, list) or not names:
-      errors.append(f"{where}.recipes: must be a non-empty list")
+    if not isinstance(names, list):
+      errors.append(f"{where}.recipes: must be a list")
       continue
-    # `recipes` choose the agents' model and `use best`; `images`, the image models offered beside them.
-    images = entry.get("images", [])
-    if not isinstance(images, list):
-      errors.append(f"{where}.images: must be a list")
-      images = []
-    for field, kind, name in [("recipes", "text", name) for name in names] + [("images", "image", name) for name in images]:
-      recipe = recipes.get(name)
+    if not any(entry.get(field) for field in BEST_FIELDS.values()):
+      errors.append(f"{where}: must recommend at least one model ({', '.join(BEST_FIELDS.values())})")
+      continue
+    # `recipes` choose the agents' model and `use best text`; the other kinds' lists, the models
+    # recommended beside it, each its own `use best <kind>`.
+    listed = []
+    for kind, field in BEST_FIELDS.items():
+      values = names if field == "recipes" else entry.get(field, [])
+      if not isinstance(values, list):
+        errors.append(f"{where}.{field}: must be a list")
+        continue
+      listed += [(field, kind, name) for name in values]
+    for field, kind, name in listed:
+      recipe = recipes.get(name) if isinstance(name, str) else None
       if recipe is None:
         errors.append(f"{where}: unknown recipe '{name}'")
         continue
       if recipe_kind(recipe) != kind:
         errors.append(f"{where}.{field}: '{name}' is of kind {recipe_kind(recipe)}, not {kind}")
         continue
+      hidden = next((flag for flag in HIDDEN_FLAGS if recipe.get(flag)), None)
+      if hidden:
+        errors.append(f"{where}.{field}: '{name}' is {hidden}, so it can't be recommended")
+        continue
       qualified = any(
-        hw.get("ram_class") == entry.get("ram_class")
-        and gpu_class(hw.get("gpu")) == gpu_class(entry.get("gpu"))
-        for hw in recipe.get("hardware", []) if isinstance(hw, dict)
+        gpu_class(hw.get("gpu")) == gpu_class(entry.get("gpu"))
+        for hw in (recipe.get("hardware") if isinstance(recipe.get("hardware"), list) else []) if isinstance(hw, dict)
       )
       if not qualified:
-        errors.append(f"{where}: recipe '{name}' has no measured [[hardware]] entry for this class")
+        errors.append(f"{where}: recipe '{name}' has no measured [[hardware]] entry for this GPU")
   return errors
 
 
@@ -1174,10 +1571,15 @@ class Catalog:
     errors = []
     if self.meta.get("schema") != SCHEMA:
       errors.append(f"catalog.toml: schema {self.meta.get('schema')} is not {SCHEMA}")
+    invalid = set()
     for rid, runtime in self.runtimes.items():
-      errors += validate_runtime(rid, runtime, self.root)
+      found = validate_runtime(rid, runtime, self.root)
+      errors += found
+      if found:
+        invalid.add(rid)
+    valid = {rid: runtime for rid, runtime in self.runtimes.items() if rid not in invalid}
     for rid, recipe in self.recipes.items():
-      errors += validate_recipe(rid, recipe, self.runtimes, self.root)
+      errors += validate_recipe(rid, recipe, valid, self.root, invalid)
     errors += validate_best(self.best, self.recipes)
     return errors
 
@@ -1185,7 +1587,7 @@ class Catalog:
 def load_catalog_dir(root):
   try:
     return Catalog(root)
-  except (OSError, tomllib.TOMLDecodeError) as error:
+  except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
     raise LocalError(f"Catalog at {root} can't be read: {error}")
 
 
@@ -1204,30 +1606,82 @@ def load_catalog():
 # ---------------------------------------------------------------- compatibility and best
 
 
+def _parse_compute_cap(value):
+  if not isinstance(value, str):
+    return None
+  match = re.fullmatch(r"(\d+)\.(\d+)", value.strip())
+  return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def compute_cap_supported(runtime, gpu):
+  """Whether `gpu`'s CUDA compute capability matches `runtime`'s optional `compute_caps` list."""
+  caps = runtime.get("compute_caps")
+  if not caps:
+    return True
+  have = _parse_compute_cap(gpu.get("compute_cap"))
+  if have is None:
+    return False
+  for entry in caps:
+    if entry.endswith("+"):
+      floor = _parse_compute_cap(entry[:-1])
+      if floor is not None and have >= floor:
+        return True
+    elif have == _parse_compute_cap(entry):
+      return True
+  return False
+
+
 def runtime_supports(runtime, gpu):
-  """Whether the runtime's image works on this GPU: its vendor, or its class, is in `gpus`."""
+  """Whether the runtime's image works on this GPU: its vendor, its class, or
+  `nvidia-discrete` for discrete NVIDIA GPUs, is in `gpus`, and its compute capability
+  matches `compute_caps` when the runtime restricts CUDA targets."""
   if bool(runtime.get("pair")) != (gpu.get("nodes", 1) == 2):
     return False
+  if runtime_is_cpu(runtime):
+    return True
+  if gpu["vendor"] == "cpu":
+    return False
   gpus = runtime.get("gpus", [])
-  return gpu["vendor"] in gpus or gpu_class(gpu["family"]) in gpus
+  matched = (
+    (gpu["vendor"] == "nvidia" and not gpu.get("unified") and "nvidia-discrete" in gpus)
+    or gpu["vendor"] in gpus
+    or gpu_class(gpu["family"]) in gpus
+  )
+  return matched and compute_cap_supported(runtime, gpu)
 
 
 def fits(variant, profile, gpu):
   """Static fit of a variant on this machine: (ok, reason)."""
   # Judged by the most the GPU can be given: use raises a cap that's lower.
   ceiling = gpu.get("max_memory_gib", gpu["memory_gib"])
-  if variant["peak_gpu_gib"] > ceiling:
-    return False, f"needs {variant['peak_gpu_gib']:g} GiB GPU-addressable memory, this GPU has {ceiling:.0f}"
-  if variant["peak_ram_gib"] + RESERVE_GIB > profile["ram_gib"]:
-    return False, f"needs {variant['peak_ram_gib']:g} GiB RAM plus {RESERVE_GIB} GiB for the desktop, this machine has {profile['ram_gib']:.0f}"
+  if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > ceiling:
+    return False, f"needs {variant['peak_gpu_gib']:g} GiB GPU-addressable memory, this GPU has {ceiling:.1f}"
+  if discrete_variant(variant) and not discrete_gpu(gpu):
+    return False, f"sized for a discrete GPU's own {variant['peak_gpu_gib']:g} GiB of VRAM"
+  uma = _uma_vram_gib(gpu)
+  total_ram = profile["ram_gib"] + uma
+  if variant["peak_ram_gib"] + RESERVE_GIB > total_ram:
+    return False, f"needs {variant['peak_ram_gib']:g} GiB RAM plus {RESERVE_GIB} GiB for the desktop, this machine has {total_ram:.1f}"
+  if uma > 0:
+    host_ram = max(0, variant["peak_ram_gib"] - max(0, variant["peak_gpu_gib"]))
+    if host_ram + RESERVE_GIB > profile["ram_gib"]:
+      return False, f"needs {host_ram:g} GiB host RAM plus {RESERVE_GIB} GiB for the desktop, this machine has {profile['ram_gib']:.1f}"
   return True, ""
+
+
+def ordered_variants(recipe, gpu):
+  discrete = discrete_gpu(gpu)
+  return sorted(recipe.get("variant", []),
+                key=lambda v: (v.get("ctx") or 0, discrete and discrete_variant(v), v["peak_ram_gib"]), reverse=True)
 
 
 def pick_variant(recipe, profile, gpu, ctx=None):
   # The largest context first, and at the same context the larger setup (more streams, a bigger
   # prompt cache) where it fits, so a smaller machine falls back to the variant sized for it.
-  # An image model's variants have no context and go by memory alone.
-  variants = sorted(recipe.get("variant", []), key=lambda v: (v.get("ctx") or 0, v["peak_ram_gib"]), reverse=True)
+  # An image model's variants have no context and go by memory alone. On a discrete GPU a variant
+  # sized for its VRAM comes first at the same context: one sized for unified memory counts the
+  # GPU's share as RAM, which a card's weights don't take.
+  variants = ordered_variants(recipe, gpu)
   if ctx:
     variants = [v for v in variants if v.get("ctx") == ctx]
     if not variants:
@@ -1250,37 +1704,86 @@ def compatibility(catalog, rid, profile, gpu, ctx=None):
   return pick_variant(recipe, profile, gpu, ctx)
 
 
-def match_class(best, profile, gpu):
-  return next((entry for entry in best["class"]
-               if gpu_class(entry["gpu"]) == gpu_class(gpu["family"]) and entry["ram_class"] == profile["ram_class"]), None)
+def local_held_vram_gib(gpu):
+  """The VRAM of a discrete card that running or stopping local models hold: what letting them finish stopping would free."""
+  held = 0
+  for rid in known_models():
+    props = unit_props(rid, "ActiveState", "ControlGroup")
+    if props.get("ActiveState") in ("active", "activating", "reloading", "deactivating") and props.get("ControlGroup"):
+      held += gpu_held_vram_bytes(props["ControlGroup"], gpu)
+  return gib(held)
+
+
+def roomy_variant(recipe, variant, profile, gpu):
+  """The variant to set up on a discrete card that something besides local models shares, such
+  as the desktop it drives. Fit goes by the card's size, so the largest variant can fit a card
+  and never what the desktop leaves of it: a 15 GiB variant on a 16 GB card whose desktop holds
+  2. Stopping every local model wouldn't make that room, so the next variant at the same context
+  that fits what the card can give is the one to set up, and the first stays where none does."""
+  if not discrete_gpu(gpu) or variant["peak_gpu_gib"] <= 0:
+    return variant
+  room = free_memory(gpu)[1] + local_held_vram_gib(gpu)
+  if variant["peak_gpu_gib"] <= room:
+    return variant
+  for other in ordered_variants(recipe, gpu):
+    if (other is not variant and other.get("ctx") == variant.get("ctx") and 0 < other["peak_gpu_gib"] <= room
+        and fits(other, profile, gpu)[0]):
+      return other
+  return variant
+
+
+def match_class(best, profile, gpu, field="recipes"):
+  """The class this machine takes its `field` list from: its own GPU class at its memory class
+  (ram_class for unified GPUs, vram_class for discrete GPUs), or, where that lists none,
+  the nearest smaller memory class of the same GPU that does. A bigger machine recommends what
+  a smaller one does until best.toml says otherwise, so a recommendation needs measuring only
+  on the smallest machine that makes it."""
+  want_kind, want_size = gpu_memory_class(profile, gpu)
+  same = []
+  for entry in best["class"]:
+    if gpu_class(entry["gpu"]) != gpu_class(gpu["family"]) or not entry.get(field):
+      continue
+    mem = entry_memory_class(entry)
+    if mem and mem[0] == want_kind and mem[1] <= want_size:
+      same.append((mem[1], entry))
+  return max(same, key=lambda pair: pair[0], default=(0, None))[1]
 
 
 def resolve_best(catalog, profile, gpu=None, ctx=None, field="recipes"):
   """The first fitting recipe of the class of `gpu`, or, with none named, of this machine's
-  GPUs from the strongest down: a pair's class first, then its own node's. `field` is the class's
-  list to choose from: its text recipes, or with "images" its image models."""
+  GPUs from the strongest down (a pair's class first, then discrete GPUs, then integrated ones),
+  falling back to the CPU class when best.toml recommends one for `field`.
+  `field` is the class's list to choose from: its text recipes, or another kind's list (BEST_FIELDS)."""
   if gpu is not None:
     return _resolve_class(catalog, profile, gpu, ctx, field)
-  gpus = sorted(profile["gpus"], key=lambda g: (g.get("nodes", 1), g["memory_gib"]), reverse=True)
-  if not gpus:
+  candidates = sorted(profile["gpus"], key=gpu_rank, reverse=True)
+  cpu = cpu_device(profile)
+  if match_class(catalog.best, profile, cpu, field) is not None:
+    candidates.append(cpu)
+  if not candidates:
     raise LocalError("No supported GPU found on this machine")
   failures = []
-  for candidate in gpus:
+  for candidate in candidates:
     try:
       return _resolve_class(catalog, profile, candidate, ctx, field)
     except LocalError as error:
       failures.append((candidate, error))
-  # The most telling failure: the first GPU that has a recommendation at all.
-  classed = [error for candidate, error in failures if match_class(catalog.best, profile, candidate)]
+  # The most telling failure: the first candidate that has a recommendation for this field (else any).
+  classed = [error for candidate, error in failures if match_class(catalog.best, profile, candidate, field)]
+  if not classed:
+    classed = [error for candidate, error in failures if match_class(catalog.best, profile, candidate)]
   raise classed[0] if classed else failures[0][1]
 
 
 def _resolve_class(catalog, profile, gpu, ctx=None, field="recipes"):
-  entry = match_class(catalog.best, profile, gpu)
+  entry = match_class(catalog.best, profile, gpu, field)
+  if entry is None and match_class(catalog.best, profile, gpu) is not None:
+    kind = next((name for name, listed in BEST_FIELDS.items() if listed == field), field)
+    raise LocalError(f"No {kind} model is recommended for this machine yet ({gpu['family']}, {gpu_memory_label(profile, gpu)})")
   if entry is None:
     near = [rid for rid, recipe in catalog.recipes.items() if any(gpu_class(hw.get("gpu")) == gpu_class(gpu["family"]) for hw in recipe.get("hardware", []))]
     raise LocalError(
-      f"No recommendation for this machine yet ({gpu['family']}, {profile['ram_class']} GB, {profile['platform']}).\n"
+      f"No recommendation for this machine yet ({gpu['family']}, {gpu_memory_label(profile, gpu)}, {profile['platform']}).\n"
       + (f"Recipes measured on the same GPU family: {', '.join(near)}" if near else "No recipes are measured on this GPU family yet.")
     )
   skipped = []
@@ -1293,39 +1796,63 @@ def _resolve_class(catalog, profile, gpu, ctx=None, field="recipes"):
       # A requested context this recipe has no variant for passes to the next recommendation.
       variant, reason = None, str(error)
     if variant:
-      return rid, variant, skipped
+      return rid, variant, skipped, gpu
     skipped.append((rid, reason))
   details = "; ".join(f"{rid}: {reason}" for rid, reason in skipped)
   raise LocalError(f"No recommended recipe fits this machine: {details}")
 
 
-def recipe_listing(catalog, profile, running=()):
+def recipe_listing(catalog, profile, running=(), experimental=False, retired=False):
+  """The catalog's recipes for this machine. An experimental or retired one is left out unless
+  it's set up here, so it can still be started, stopped and removed, or experimental or retired
+  asks for those too."""
+  shown = {"experimental": experimental, "retired": retired}
   rows = []
+  ranks = {}
   try:
     gpu = choose_gpu(profile)
   except LocalError as error:
     gpu, gpu_error = None, str(error)
   best_ids = set()
-  if gpu:
-    for field in ("recipes", "images"):
-      try:
-        best_ids.add(resolve_best(catalog, profile, field=field)[0])
-      except LocalError:
-        pass
+  for field in BEST_FIELDS.values():
+    try:
+      best_ids.add(resolve_best(catalog, profile, field=field)[0])
+    except LocalError:
+      pass
   for rid in sorted(catalog.recipes):
     recipe = catalog.recipes[rid]
+    if any(recipe.get(flag) and not shown[flag] for flag in HIDDEN_FLAGS) and not recipe_installed(rid):
+      continue
     runtime = catalog.runtimes.get(recipe.get("runtime"), {})
-    if gpu:
+    if gpu or runtime_is_cpu(runtime):
       own = recipe_gpu(profile, recipe, runtime=runtime)
       variant, reason = compatibility(catalog, rid, profile, own)
     else:
       own, variant, reason = None, None, gpu_error
     review = load_review(catalog, runtime) if runtime.get("tier") == "third-party" else {}
     measured = load_measurement(catalog, recipe, profile, own) if variant else {}
+    kind = recipe_kind(recipe)
+    field = BEST_FIELDS.get(kind, "recipes")
+    cls = match_class(catalog.best, profile, own, field) if own else None
+    cls_list = cls.get(field, []) if cls else []
+    cls_rank = len(cls_list) - cls_list.index(rid) if rid in cls_list else 0
+    specific_gpu = own is not None and not runtime_is_cpu(runtime) and gpu_class(own["family"]) in runtime.get("gpus", [])
+    ranks[rid] = (
+      not recipe.get("experimental") and not recipe.get("retired"),
+      not runtime_is_cpu(runtime),
+      rid in best_ids,
+      cls_rank,
+      specific_gpu,
+      bool(measured),
+      (variant.get("ctx") or 0) if variant else 0,
+      variant_memory_gib(variant) or 0,
+    )
+    discrete_vram = bool(variant and own is not None and discrete_gpu(own) and variant["peak_gpu_gib"] > 0)
     rows.append({
       "id": rid,
-      "kind": recipe_kind(recipe),
+      "kind": kind,
       "edit": bool(recipe.get("edit")),
+      **({"vocals": bool(recipe.get("vocals", True))} if kind == "music" else {}),
       "name": recipe.get("name", rid),
       "runtime": recipe.get("runtime", ""),
       "tier": runtime.get("tier", ""),
@@ -1333,20 +1860,45 @@ def recipe_listing(catalog, profile, running=()):
       "vendor": recipe.get("vendor", ""),
       "architecture": recipe.get("architecture", ""),
       "installed": recipe_installed(rid),
+      "experimental": bool(recipe.get("experimental")),
+      "retired": bool(recipe.get("retired")),
       "available": variant is not None,
       "reason": "" if variant else reason,
       # The recommendation of its kind: the agents' model, or the image model beside it.
       "best": rid in best_ids,
       "active": rid in running,
-      # What the card shows: the measured footprint, context and speed at a
-      # long prompt on this machine class.
-      "memory_gib": variant["peak_ram_gib"] if variant else None,
+      # What the card shows: the measured footprint (VRAM on discrete GPUs, RAM on unified/CPU),
+      # host RAM needed, context and speed at a long prompt on this chip.
+      "memory_gib": variant_memory_gib(variant),
+      "ram_gib": variant["peak_ram_gib"] if variant else None,
+      "memory_kind": ("vram" if discrete_vram else "ram") if variant else None,
       # What its setup downloads, when the recipe says.
       "download_gib": recipe.get("download_gib"),
       "context": variant.get("ctx") if variant else None,
       "decode_tok_s": measured.get("long", {}).get("decode_tok_s"),
       "prefill_tok_s": measured.get("long", {}).get("prefill_tok_s"),
     })
+  # Only offer one build of each (kind, name) on a machine: keep the strongest fitting recipe
+  # (non-hidden over experimental/retired, GPU over CPU, recommended over not, chip-specific
+  # runtime over vendor-wide, measured on this chip over unmeasured, then larger context and
+  # memory footprint) and hide the smaller/fallback builds unless already installed.
+  winners = {}
+  for row in rows:
+    if not row["available"]:
+      continue
+    key = (row["kind"], row["name"])
+    rank = ranks[row["id"]]
+    if key not in winners or rank > winners[key][0]:
+      winners[key] = (rank, row)
+  for row in rows:
+    key = (row["kind"], row["name"])
+    if row["available"] and not row["installed"] and key in winners and winners[key][1]["id"] != row["id"]:
+      winner = winners[key][1]
+      row["available"] = False
+      if runtime_is_cpu(catalog.runtimes.get(row["runtime"], {})) and not runtime_is_cpu(catalog.runtimes.get(winner["runtime"], {})):
+        row["reason"] = "A GPU build runs on this machine"
+      else:
+        row["reason"] = f"Superseded by {winner['id']} on this machine"
   return rows
 
 
@@ -1356,10 +1908,11 @@ def recipe_installed(rid):
 
 
 def load_measurement(catalog, recipe, profile, gpu):
-  """The bench numbers the catalog recorded for this recipe on this machine class: its own
+  """The bench numbers the catalog recorded for this recipe on this chip: its own
   family's where it has them, else those of a family sharing the class (a GB10's for an N1x)."""
   matches = [hw for hw in recipe.get("hardware", [])
-             if gpu_class(hw.get("gpu")) == gpu_class(gpu["family"]) and hw.get("ram_class") == profile["ram_class"] and hw.get("platform") in (None, profile["platform"])]
+             if gpu_class(hw.get("gpu")) == gpu_class(gpu["family"])
+             and hw.get("platform") in (None, profile["platform"])]
   for hw in sorted(matches, key=lambda hw: hw.get("gpu") != gpu["family"])[:1]:
     try:
       with open(os.path.join(catalog.root, hw["measured"]), "rb") as handle:
@@ -1394,36 +1947,126 @@ def hf_token():
   return token
 
 
-def http_json(url, timeout=60):
+WEIGHT_LOCK_SCHEMA = 1
+WEIGHT_LOCK_RELPATH = os.path.join("recipes", "weights.lock.json")
+WEIGHT_MIRROR_CN = "https://ai.omarchy.cn"
+WEIGHT_EXCLUDED_LICENSES = ("minimax",)
+
+
+def _origin(url):
+  parsed = urllib.parse.urlparse(url)
+  scheme = (parsed.scheme or "").lower()
+  port = parsed.port or (443 if scheme == "https" else 80 if scheme == "http" else None)
+  return (scheme, (parsed.hostname or "").lower(), port)
+
+
+class _SafeAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+  """Drop Authorization header whenever a redirect changes origin so HF_TOKEN never leaks."""
+
+  def redirect_request(self, req, fp, code, msg, headers, newurl):
+    new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+    if new_req is not None and _origin(req.full_url) != _origin(new_req.full_url):
+      new_req.remove_header("Authorization")
+    return new_req
+
+
+_SAFE_OPENER = urllib.request.build_opener(_SafeAuthRedirectHandler())
+
+
+def _is_hf_url(url):
+  return _origin(url) == ("https", "huggingface.co", 443)
+
+
+def _hf_headers(url, extra=None):
   headers = {"User-Agent": "omarchy-agent-local"}
+  if extra:
+    headers.update(extra)
   token = hf_token()
-  if token and url.startswith("https://huggingface.co/"):
+  if token and _is_hf_url(url):
     headers["Authorization"] = f"Bearer {token}"
-  request = urllib.request.Request(url, headers=headers)
+  return headers
+
+
+def weight_mirror_excluded(license_name):
+  low = (license_name or "").lower()
+  return any(tok in low for tok in WEIGHT_EXCLUDED_LICENSES)
+
+
+def weight_urls(record):
+  hf_url = f"https://huggingface.co/{record['repo']}/resolve/{record['revision']}/{urllib.request.quote(record['path'])}"
+  if machine_region() == "cn" and record.get("sha256") and not weight_mirror_excluded(record.get("license")):
+    return [f"{WEIGHT_MIRROR_CN}/models/sha256/{record['sha256']}", hf_url]
+  return [hf_url]
+
+
+def load_weight_lock(root=None):
+  if root is None:
+    root = os.environ.get("OMARCHY_LOCAL_AI_CATALOG", os.path.dirname(os.path.realpath(__file__)))
+  path = os.path.join(root, WEIGHT_LOCK_RELPATH)
+  if not os.path.isfile(path):
+    return {}
   try:
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with open(path, encoding="utf-8") as handle:
+      data = json.load(handle)
+  except (OSError, ValueError) as error:
+    raise LocalError(f"Weight lock at {path} can't be read: {error}")
+  if not isinstance(data, dict) or data.get("schema") != WEIGHT_LOCK_SCHEMA or not isinstance(data.get("repos"), dict):
+    raise LocalError(f"Weight lock at {path} has unsupported schema")
+  return data["repos"]
+
+
+def http_json(url, timeout=60):
+  request = urllib.request.Request(url, headers=_hf_headers(url))
+  try:
+    with _SAFE_OPENER.open(request, timeout=timeout) as response:
       return json.load(response)
-  except (urllib.error.URLError, TimeoutError, ValueError) as error:
+  except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError) as error:
     raise LocalError(f"Can't read {url}: {error}")
 
 
 def hf_tree(repo, revision, cache):
   key = f"{repo}@{revision}"
   if key not in cache:
-    cache[key] = http_json(f"https://huggingface.co/api/models/{repo}/tree/{revision}?recursive=1")
+    url = f"https://huggingface.co/api/models/{repo}/tree/{revision}?recursive=1"
+    items = []
+    while url:
+      try:
+        with _SAFE_OPENER.open(urllib.request.Request(url, headers=_hf_headers(url)), timeout=60) as response:
+          page = json.load(response)
+          link = response.headers.get("Link", "")
+      except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError) as error:
+        raise LocalError(f"Can't read {url}: {error}")
+      if not isinstance(page, list):
+        raise LocalError(f"Unexpected tree response from {url}")
+      items.extend(page)
+      nxt = re.search(r'<([^>]+)>;\s*rel="next"', link)
+      url = urllib.parse.urljoin(url, nxt.group(1)) if nxt else ""
+    cache[key] = items
   return cache[key]
 
 
-def build_artifacts(recipe, tree_cache=None):
-  """Expand a recipe's artifacts against Hugging Face's file list at each pinned revision."""
+def build_artifacts(recipe, tree_cache=None, lock=None, allow_hf=True):
+  """Expand a recipe's artifacts from the signed weight lockfile, falling back to HF tree API."""
   tree_cache = {} if tree_cache is None else tree_cache
+  if lock is None:
+    lock = load_weight_lock()
   files = []
   destinations = {}
   roles = {}
   for artifact in recipe["artifacts"]:
-    tree = [entry for entry in hf_tree(artifact["repo"], artifact["revision"], tree_cache) if entry.get("type") == "file"]
+    repo_key = f"{artifact['repo']}@{artifact['revision']}"
+    locked = lock.get(repo_key) if repo_key not in tree_cache else None
+    if locked is not None:
+      tree = [{"type": "file", **entry} for entry in locked]
+    elif allow_hf:
+      tree = [entry for entry in hf_tree(artifact["repo"], artifact["revision"], tree_cache) if entry.get("type") == "file"]
+    else:
+      raise LocalError(f"{artifact['repo']}@{artifact['revision'][:12]} is missing from weights.lock.json; run `omarchy-local-ai lock .`")
     for pattern in artifact["files"]:
       matched = [entry for entry in tree if fnmatch.fnmatchcase(entry["path"], pattern)]
+      if not matched and locked is not None and allow_hf:
+        tree = [entry for entry in hf_tree(artifact["repo"], artifact["revision"], tree_cache) if entry.get("type") == "file"]
+        matched = [entry for entry in tree if fnmatch.fnmatchcase(entry["path"], pattern)]
       if not matched:
         raise LocalError(f"{artifact['repo']}@{artifact['revision'][:12]} has no file matching {pattern}")
       for entry in matched:
@@ -1444,10 +2087,11 @@ def build_artifacts(recipe, tree_cache=None):
           "size": int(lfs.get("size", entry.get("size", 0))),
           "license": artifact["license"],
         }
-        if lfs.get("oid"):
-          record["sha256"] = lfs["oid"]
-        else:
-          record["git_oid"] = entry["oid"]
+        sha = entry.get("sha256") or lfs.get("oid")
+        if sha:
+          record["sha256"] = sha
+        if entry.get("git_oid") or (not lfs.get("oid") and entry.get("oid")):
+          record["git_oid"] = entry.get("git_oid") or entry["oid"]
         destinations[dest] = record
         files.append(record)
     for role in ROLES:
@@ -1461,9 +2105,9 @@ def build_artifacts(recipe, tree_cache=None):
 
 
 def blob_path(record):
-  if "sha256" in record:
-    return os.path.join(data_dir(), "blobs", "sha256", record["sha256"])
-  return os.path.join(data_dir(), "blobs", "git", record["git_oid"])
+  if "git_oid" in record:
+    return os.path.join(data_dir(), "blobs", "git", record["git_oid"])
+  return os.path.join(data_dir(), "blobs", "sha256", record["sha256"])
 
 
 def _hasher(record):
@@ -1484,14 +2128,20 @@ def verify_file(path, record):
   return digest.hexdigest() == expected
 
 
+class _Cancelled(Exception):
+  """Internal signal used to stop a sibling download or image pull when the other fails."""
+
+
 class Progress:
   """Bytes a setup fetches: printed every few seconds and, with a recipe id,
-  published to the agents panel through the setup's installing record."""
+  published to the local models panel through the setup's installing record."""
 
   def __init__(self, total=0, rid=None):
     self.total = total
     self.done = 0
     self.image = (0, 0)
+    self.extract = (0, 0)
+    self.skipped = 0
     self.lock = threading.Lock()
     self.last = 0
     self.published = 0
@@ -1503,6 +2153,14 @@ class Progress:
   def grow(self, amount):
     with self.lock:
       self.total += amount
+    self.publish(force=True)
+
+  def expect_image(self, total):
+    """Reserve the runtime image's download and unpack share before weights start,
+    so the bar advances straight to 100% instead of jumping back when the pull begins."""
+    with self.lock:
+      self.image = (0, total)
+      self.extract = (0, int(total * IMAGE_EXTRACT_WEIGHT))
     self.publish(force=True)
 
   def add(self, amount):
@@ -1519,81 +2177,194 @@ class Progress:
     """Bytes already on disk from an interrupted download: done, but not part
     of the speed, so every sample moves up with them."""
     with self.lock:
-      self.done += amount
-      self.samples = [(at, done + amount) for at, done in self.samples]
+      self.done = max(0, self.done + amount)
+      self.samples = [(at, max(0, done + amount)) for at, done in self.samples]
     self.publish()
 
-  def pulled(self, got, total):
-    """The runtime image's layers so far, which count toward the same bar."""
+  def pulled(self, got, total, skipped=0, extract_done=None, extract_total=None):
+    """The runtime image's layers so far, which count toward the same bar.
+    Skipped layers already in Podman's store advance the bar without counting as speed,
+    and unpacking progress advances the bar without inflating the network rate."""
     with self.lock:
+      delta_skipped = max(0, skipped - self.skipped)
+      if delta_skipped:
+        self.skipped = skipped
+        self.samples = [(at, done + delta_skipped) for at, done in self.samples]
       self.image = (got, total)
+      if extract_done is not None and extract_total is not None:
+        self.extract = (extract_done, extract_total)
     self.publish()
+
+  def _snapshot_locked(self, now):
+    downloaded = self.done + self.image[0]
+    done = downloaded + self.extract[0]
+    total = self.total + self.image[1] + self.extract[1]
+    self.samples.append((now, downloaded))
+    while len(self.samples) > 2 and now - self.samples[1][0] > PROGRESS_WINDOW_SECONDS:
+      self.samples.pop(0)
+    first_time, first_done = self.samples[0]
+    rate = (downloaded - first_done) / (now - first_time) if now - first_time > 0.2 else 0
+    return done, total, rate
 
   def snapshot(self):
     with self.lock:
-      done = self.done + self.image[0]
-      total = self.total + self.image[1]
-      now = time.time()
-      self.samples.append((now, done))
-      while len(self.samples) > 2 and now - self.samples[1][0] > PROGRESS_WINDOW_SECONDS:
-        self.samples.pop(0)
-      first_time, first_done = self.samples[0]
-      rate = (done - first_done) / (now - first_time) if now - first_time > 0.2 else 0
-      return done, total, rate
+      return self._snapshot_locked(time.time())
 
   def publish(self, force=False):
     if not self.rid:
       return
-    now = time.time()
-    if not force and now - self.published < PROGRESS_PUBLISH_SECONDS:
-      return
-    self.published = now
-    done, total, rate = self.snapshot()
+    with self.lock:
+      now = time.time()
+      if not force and now - self.published < PROGRESS_PUBLISH_SECONDS:
+        return
+      self.published = now
+      done, total, rate = self._snapshot_locked(now)
     update_installing(self.rid, phase="downloading", done_bytes=int(done), total_bytes=int(total), rate_bytes_s=int(rate))
 
 
-def download(record, progress):
-  url = f"https://huggingface.co/{record['repo']}/resolve/{record['revision']}/{urllib.request.quote(record['path'])}"
-  staging = ensure_dir(os.path.join(data_dir(), "staging"))
-  part = os.path.join(staging, os.path.basename(blob_path(record)) + ".part")
-  if os.path.exists(part) and os.path.getsize(part) <= record["size"]:
-    progress.resumed(os.path.getsize(part))
-  for attempt in range(5):
-    offset = os.path.getsize(part) if os.path.exists(part) else 0
-    if offset > record["size"]:
-      os.unlink(part)
-      offset = 0
-    if offset == record["size"]:
-      break
-    headers = {"User-Agent": "omarchy-agent-local"}
-    if offset:
-      headers["Range"] = f"bytes={offset}-"
-    token = hf_token()
-    if token:
-      headers["Authorization"] = f"Bearer {token}"
-    try:
-      with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120) as response:
-        if offset and response.status != 206:
-          offset = 0
-          mode = "wb"
-        else:
-          mode = "ab" if offset else "wb"
-        with open(part, mode) as handle:
-          while chunk := response.read(8 * 2**20):
-            handle.write(chunk)
-            progress.add(len(chunk))
-      break
-    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
-      if attempt == 4:
-        raise LocalError(f"Download of {record['repo']}/{record['path']} failed: {error}")
-      time.sleep(3 * (attempt + 1))
-  if not verify_file(part, record):
-    os.unlink(part)
-    raise LocalError(f"{record['repo']}/{record['path']} doesn't match its published hash; discarded")
+def _valid_content_range(header_val, offset, total_size):
+  if not header_val or total_size <= 0:
+    return False
+  match = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+)", header_val.strip())
+  if not match:
+    return False
+  start, end, size = int(match.group(1)), int(match.group(2)), int(match.group(3))
+  return start == offset and end == total_size - 1 and size == total_size
+
+
+def _promote_part(part, record):
   target = blob_path(record)
   ensure_dir(os.path.dirname(target))
   os.chmod(part, 0o644)
   os.replace(part, target)
+
+
+def download(record, progress, cancel=None):
+  if cancel and cancel.is_set():
+    raise _Cancelled()
+  urls = weight_urls(record)
+  staging = ensure_dir(os.path.join(data_dir(), "staging"))
+  part = os.path.join(staging, os.path.basename(blob_path(record)) + ".part")
+  counted = 0
+
+  def reset_part():
+    nonlocal counted
+    if os.path.exists(part):
+      os.unlink(part)
+    if counted:
+      progress.resumed(-counted)
+      counted = 0
+
+  if os.path.exists(part):
+    part_size = os.path.getsize(part)
+    if part_size > record["size"]:
+      os.unlink(part)
+    elif part_size == record["size"]:
+      if verify_file(part, record):
+        progress.resumed(part_size)
+        _promote_part(part, record)
+        return
+      os.unlink(part)
+    elif part_size > 0:
+      progress.resumed(part_size)
+      counted = part_size
+
+  last_error = None
+  for url_idx, url in enumerate(urls):
+    is_last = url_idx + 1 == len(urls)
+    max_attempts = 5 if is_last else 3
+    source_ok = False
+    for attempt in range(max_attempts):
+      if cancel and cancel.is_set():
+        raise _Cancelled()
+      offset = os.path.getsize(part) if os.path.exists(part) else 0
+      if offset > record["size"]:
+        reset_part()
+        offset = 0
+      if offset == record["size"] and record["size"] > 0:
+        source_ok = True
+        break
+      headers = _hf_headers(url, {"Range": f"bytes={offset}-"} if offset else None)
+      try:
+        with _SAFE_OPENER.open(urllib.request.Request(url, headers=headers), timeout=120) as response:
+          if offset:
+            if response.status == 206:
+              if not _valid_content_range(response.headers.get("Content-Range"), offset, record["size"]):
+                reset_part()
+                raise OSError(f"Invalid Content-Range {response.headers.get('Content-Range')!r} for offset {offset}")
+              mode = "ab"
+            elif response.status == 200:
+              if counted:
+                progress.resumed(-counted)
+                counted = 0
+              mode = "wb"
+            else:
+              reset_part()
+              raise OSError(f"Unexpected HTTP {response.status} for Range resume")
+          else:
+            if response.status != 200:
+              raise OSError(f"Unexpected HTTP {response.status} for full download")
+            mode = "wb"
+          with open(part, mode) as handle:
+            while chunk := response.read(2 * 2**20):
+              if cancel and cancel.is_set():
+                raise _Cancelled()
+              handle.write(chunk)
+              progress.add(len(chunk))
+              counted += len(chunk)
+        got = os.path.getsize(part) if os.path.exists(part) else 0
+        if got < record["size"]:
+          raise OSError(f"Short read ({got} of {record['size']} bytes)")
+        if got > record["size"]:
+          reset_part()
+          raise OSError(f"Oversized read ({got} of {record['size']} bytes)")
+        source_ok = True
+        break
+      except _Cancelled:
+        raise
+      except urllib.error.HTTPError as error:
+        if cancel and cancel.is_set():
+          raise _Cancelled()
+        last_error = error
+        code = error.code
+        error.close()
+        if code == 416 and os.path.exists(part):
+          reset_part()
+          continue
+        if not is_last and code in (403, 404, 410):
+          break
+        if attempt + 1 == max_attempts:
+          break
+      except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException) as error:
+        if cancel and cancel.is_set():
+          raise _Cancelled()
+        last_error = error
+        if attempt + 1 == max_attempts:
+          break
+      delay = (2 if not is_last else 3) * (attempt + 1)
+      if cancel:
+        if cancel.wait(delay):
+          raise _Cancelled()
+      else:
+        time.sleep(delay)
+
+    if cancel and cancel.is_set():
+      raise _Cancelled()
+    if source_ok and os.path.exists(part):
+      if verify_file(part, record):
+        _promote_part(part, record)
+        return
+      reset_part()
+      last_error = LocalError(f"{record['repo']}/{record['path']} doesn't match its published hash; discarded")
+    if not is_last:
+      reset_part()
+      host = urllib.parse.urlparse(url).hostname or url
+      next_host = urllib.parse.urlparse(urls[url_idx + 1]).hostname or urls[url_idx + 1]
+      say(f"  mirror {host} failed for {record['path']}, retrying via {next_host}")
+
+  if isinstance(last_error, LocalError):
+    raise last_error
+  raise LocalError(f"Download of {record['repo']}/{record['path']} failed: {last_error}")
 
 
 def adopt_seed(record, seed_dir):
@@ -1634,10 +2405,16 @@ def validate_files(files, roles):
     _safe_relpath(record.get("dest"), f"{where}.dest", errors)
     if not isinstance(record.get("size"), int) or record["size"] < 0:
       errors.append(f"{where}.size: must be a non-negative integer")
+    has_hash = False
     if "sha256" in record:
+      has_hash = True
       if not SHA256_RE.match(str(record["sha256"])):
         errors.append(f"{where}.sha256: must be 64 hex characters")
-    elif not SHA_RE.match(str(record.get("git_oid", ""))):
+    if "git_oid" in record:
+      has_hash = True
+      if not SHA_RE.match(str(record["git_oid"])):
+        errors.append(f"{where}.git_oid: must be 40 hex characters")
+    if not has_hash:
       errors.append(f"{where}: needs sha256 or a 40-hex git_oid")
     dests.add(record.get("dest"))
   if len(dests) != len(files):
@@ -1656,7 +2433,7 @@ def validate_files(files, roles):
 def fileset_id(files):
   digest = hashlib.sha256()
   for record in sorted(files, key=lambda r: r["dest"]):
-    digest.update(f"{record['dest']}\0{record.get('sha256') or record.get('git_oid')}\n".encode())
+    digest.update(f"{record['dest']}\0{record.get('git_oid') or record.get('sha256')}\n".encode())
   return digest.hexdigest()[:16]
 
 
@@ -1680,15 +2457,15 @@ def prune_filesets(rid, keep):
   # The peer's copies too, once the setup that replaced them is the current one.
   setup = manifest.get("pair")
   if setup:
-    peer_base = os.path.dirname(peer_fileset_dir(setup, rid, keep))
     q = shlex.quote
     try:
+      peer_base = os.path.dirname(peer_fileset_dir(setup, rid, keep))
       pair_ssh(setup["peer"], f"cd {q(peer_base)} && for d in *; do case $d in {q(keep)}|{q(current)}*) ;; *) rm -rf -- \"$d\" ;; esac; done", check=False)
     except LocalError:
       pass
 
 
-def materialize(rid, files, roles, seed_dir=None, progress=None):
+def materialize(rid, files, roles, seed_dir=None, progress=None, cancel=None):
   """Fetch a run's files and link them into their own file-set directory.
   Returns the file set id the unit mounts."""
   validate_files(files, roles)
@@ -1705,9 +2482,36 @@ def materialize(rid, files, roles, seed_dir=None, progress=None):
     say(f"Downloading {len(missing)} file(s), {gib(need):.1f} GiB, from Hugging Face")
     progress = progress or Progress()
     progress.grow(need)
+    sibling_failed = threading.Event()
+    class _CombinedCancel:
+      def is_set(self):
+        return sibling_failed.is_set() or (cancel is not None and cancel.is_set())
+      def wait(self, timeout):
+        deadline = time.monotonic() + timeout
+        while not self.is_set():
+          remaining = deadline - time.monotonic()
+          if remaining <= 0:
+            return False
+          sibling_failed.wait(min(remaining, 0.25))
+        return True
+    worker_cancel = _CombinedCancel() if cancel is not None else sibling_failed
+    first_error = None
+    cancelled_externally = False
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-      for future in [pool.submit(download, record, progress) for record in missing]:
-        future.result()
+      futures = [pool.submit(download, record, progress, worker_cancel) for record in missing]
+      for future in concurrent.futures.as_completed(futures):
+        try:
+          future.result()
+        except _Cancelled:
+          cancelled_externally = True
+        except BaseException as error:
+          if first_error is None:
+            first_error = error
+          sibling_failed.set()
+    if first_error is not None:
+      raise first_error
+    if cancelled_externally or (cancel and cancel.is_set()):
+      raise _Cancelled()
   fileset = fileset_id(files)
   target = fileset_dir(rid, fileset)
   if os.path.isdir(target):
@@ -1803,7 +2607,8 @@ def device_lines(runtime, gpu):
     elif device == "kfd":
       lines.append("AddDevice=/dev/kfd")
     elif device == "cdi-nvidia":
-      lines.append("AddDevice=nvidia.com/gpu=all")
+      target = gpu.get("nvidia_uuid") or gpu.get("nvidia_index") or "all"
+      lines.append(f"AddDevice=nvidia.com/gpu={target}")
     elif device == "infiniband":
       lines.append("AddDevice=/dev/infiniband")
   return lines
@@ -1831,12 +2636,14 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
   key_mapping = runtime["inputs"]["key"]
   pair = runtime.get("pair")
   port = port_for(rid)
+  model_base = os.path.join("%h", os.path.relpath(os.path.join(data_dir(), "models", rid), home()))
   lines = [
-    "# Generated by omarchy-agent-local use; changes are overwritten.",
+    "# Generated by omarchy-models use; changes are overwritten.",
     "[Unit]",
     f"Description=Omarchy local model {rid}",
+    # Stop with the graphical session without ordering ahead of it, so container
+    # teardown runs in parallel with compositor shutdown.
     "PartOf=graphical-session.target",
-    "After=graphical-session.target",
     "StartLimitIntervalSec=10m",
     "StartLimitBurst=3",
     "",
@@ -1845,6 +2652,7 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
     "[Container]",
     f"ContainerName={unit_base(rid)}",
     f"Image={runtime['image']}",
+    "Pull=never",
     f"Label=org.omarchy.agent-local.recipe={rid}",
   ]
   if pair:
@@ -1852,8 +2660,8 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
     # loopback only, on the model's own port.
     lines += [
       "Network=host",
-      f"Volume=%h/.local/share/omarchy/agent-local/models/{rid}/{fileset}:/models:ro",
-      "Volume=" + rank_mount(runtime, f"%h/.local/share/omarchy/agent-local/models/{rid}/{rank_folder(fileset, 0, runtime)}"),
+      f"Volume={model_base}/{fileset}:/models:ro",
+      "Volume=" + rank_mount(runtime, f"{model_base}/{rank_folder(fileset, 0, runtime)}"),
       f"EnvironmentFile=%h/.local/state/omarchy/agent-local/pair/{rid}.env",
       "Ulimit=stack=67108864:67108864",
       "Tmpfs=/tmp",
@@ -1863,7 +2671,7 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
     lines += [
       f"Network={NETWORK_UNIT}",
       f"PublishPort=127.0.0.1:{port}:{runtime['port']}",
-      f"Volume=%h/.local/share/omarchy/agent-local/models/{rid}/{fileset}:/models:ro",
+      f"Volume={model_base}/{fileset}:/models:ro",
     ]
   lines.append(f"Secret={SECRET},type=env,target={KEY_ENV}")
   if "env" in key_mapping:
@@ -1922,21 +2730,22 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
       "OOMPolicy=stop",
       "RestartPreventExitStatus=137 SIGKILL",
     ]
+  # The hooks run this engine by its own path: the systemd user manager's PATH needn't hold
+  # Omarchy's bin, and the engine that wrote the unit is the one that knows it.
+  engine = _quote(ENGINE)
   if pair:
     # Rank 1 starts on the peer first and stops with this unit, however it ends; the start also
     # writes this unit's environment file, the link as it is now.
     lines += [
-      f"ExecStartPre=/usr/bin/env omarchy-agent-local link-worker start {rid}",
-      f"ExecStopPost=-/usr/bin/env omarchy-agent-local link-worker stop {rid}",
+      f"ExecStartPre={engine} link-worker start {rid}",
+      f"ExecStopPost=-{engine} link-worker stop {rid}",
     ]
   lines += [
-    # The agents panel watches status.json; every start, stop and crash rewrites it.
-    # systemd resolves a bare name in its own search path, not PATH; env uses the
-    # unit's PATH, which holds Omarchy's bin.
+    # The local models panel watches status.json; every start, stop and crash rewrites it.
     # Each hook says how the transition ended: systemd still reports it as
     # activating or deactivating while its Post commands run.
-    f"ExecStartPost=-/usr/bin/env omarchy-agent-local status --write --started {rid}",
-    f"ExecStopPost=-/usr/bin/env omarchy-agent-local status --write --stopped {rid}",
+    f"ExecStartPost=-{engine} status --write --started {rid}",
+    f"ExecStopPost=-{engine} status --write --stopped {rid}",
   ]
   return "\n".join(lines) + "\n"
 
@@ -2018,10 +2827,16 @@ def stop_unit(rid):
   ending isn't taken for a crash to restart, then the container is removed as ExecStop would, at
   once: a server mid-load doesn't heed SIGTERM, and a half-loaded model has nothing to save. The
   marker tells the stop hook and the start this was asked for, not a crash or a failed start, and
-  systemd's own failed state, from the killed server's exit, is cleared for the same reason."""
+  systemd's own failed state is cleared for the same reason: a server slower to exit than the stop
+  timeout is killed, and the unit would otherwise read as stopped unexpectedly."""
+  stop_path = stop_requested_path(rid)
+  write_atomic(stop_path, "")
+  now = time.time()
+  os.utime(stop_path, (now, now))
   if unit_props(rid, "ActiveState").get("ActiveState") != "activating":
-    return systemctl("stop", unit_name(rid))
-  write_atomic(stop_requested_path(rid), "")
+    result = systemctl("stop", unit_name(rid))
+    systemctl("reset-failed", unit_name(rid))
+    return result
   systemctl("stop", "--no-block", unit_name(rid))
   subprocess.run(["podman", "rm", "-v", "-f", "-i", "-t", "0", unit_base(rid)], capture_output=True)
   result = systemctl("stop", unit_name(rid))
@@ -2086,63 +2901,278 @@ def ensure_key():
 # Podman's per-layer bars, as it draws them on a terminal: "Copying blob
 # <id> [===>---] 1.2GiB / 3.4GiB | 80 MiB/s", then "Copying blob <id> done".
 PULL_BAR_RE = re.compile(r"Copying blob (\w+) .*?([\d.]+)\s*([KMG]?i?B|b) / ([\d.]+)\s*([KMG]?i?B|b)")
-PULL_DONE_RE = re.compile(r"Copying blob (\w+) (?:done|skipped)")
+PULL_DONE_RE = re.compile(r"Copying blob (\w+) (done|skipped)")
 PULL_UNITS = {"b": 1, "B": 1, "KiB": 2**10, "MiB": 2**20, "GiB": 2**30, "KB": 1e3, "MB": 1e6, "GB": 1e9}
+OVERLAY_LAYER_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-def ensure_image(image, progress=None):
+def expected_image_layers(image):
+  """Compressed layer sizes of a pinned image not yet in Podman's store, keyed by
+  the 12-hex prefix Podman prints on its pull bars. Empty when already present or
+  when the registry can't be reached."""
+  try:
+    if subprocess.run(["podman", "image", "exists", image]).returncode == 0:
+      return {}
+    layers = image_layers(image)
+  except (LocalError, OSError):
+    return {}
+  return {digest.rpartition(":")[2][:12]: size for digest, size in layers.items() if size > 0}
+
+
+def _podman_overlay_dir():
+  try:
+    result = subprocess.run(["podman", "info", "--format", "{{.Store.GraphRoot}}"], capture_output=True, text=True, timeout=5)
+    root = result.stdout.strip() if result.returncode == 0 else ""
+  except (OSError, subprocess.SubprocessError):
+    root = ""
+  if not root:
+    base = os.environ.get("XDG_DATA_HOME") or os.path.join(home(), ".local", "share")
+    root = os.path.join(base, "containers", "storage")
+  return os.path.join(root, "overlay")
+
+
+def _overlay_layer_ids(overlay_dir):
+  try:
+    return {name for name in os.listdir(overlay_dir) if OVERLAY_LAYER_RE.match(name)}
+  except OSError:
+    return set()
+
+
+def _proc_write_bytes(pid):
+  # wchar counts write() syscalls immediately without Linux page-cache writeback lag.
+  try:
+    with open(f"/proc/{pid}/io") as handle:
+      for line in handle:
+        if line.startswith("wchar:"):
+          return int(line.split(":", 1)[1].strip())
+  except (OSError, ValueError):
+    pass
+  return 0
+
+
+def _track_dir_bytes(path, seen):
+  """High-water sum of files written under a pull's temp dir, so exact byte
+  progress stays monotonic even if Podman removes blobs as layers commit."""
+  for root, _, names in os.walk(path):
+    for name in names:
+      filepath = os.path.join(root, name)
+      try:
+        size = os.path.getsize(filepath)
+      except OSError:
+        continue
+      if size > seen.get(filepath, 0):
+        seen[filepath] = size
+  return sum(seen.values())
+
+
+def _extract_fraction(extracted_layers, layers_to_extract, unpacked_bytes, compressed_bytes):
+  """How far through unpacking Podman's layers are (0..0.98 while running): blends
+  committed overlay layers with uncompressed disk writes so multi-GB layers keep moving."""
+  if layers_to_extract <= 0 or compressed_bytes <= 0:
+    return 1.0
+  layer_frac = min(1.0, max(0, extracted_layers) / layers_to_extract)
+  est_unpacked = max(1.0, compressed_bytes * IMAGE_UNPACK_RATIO)
+  raw_write = max(0, unpacked_bytes) / est_unpacked
+  write_frac = raw_write if raw_write <= 0.85 else 0.85 + 0.13 * (1 - math.exp(-(raw_write - 0.85) / 0.5))
+  return min(0.98, 0.5 * layer_frac + 0.5 * write_frac)
+
+
+IMAGE_MIRROR_NAMESPACE = "omacom/omarchy-local-ai"
+IMAGE_MIRROR_PREFIX = f"ghcr.io/{IMAGE_MIRROR_NAMESPACE}/"
+GLOBAL_IMAGE_MIRRORS = ("registry.omarchy.org",)
+CN_IMAGE_MIRRORS = ("ai.omarchy.cn", "registry.omarchy.org")
+ALLOWED_MANIFEST_TYPES = frozenset((
+  "application/vnd.oci.image.index.v1+json",
+  "application/vnd.docker.distribution.manifest.list.v2+json",
+  "application/vnd.oci.image.manifest.v1+json",
+  "application/vnd.docker.distribution.manifest.v2+json",
+))
+
+
+def machine_region():
+  path = os.environ.get("OMARCHY_REGION_FILE") or "/etc/omarchy/region"
+  return _read(path).strip() or "global"
+
+
+def image_mirrors(image):
+  if not image.startswith(IMAGE_MIRROR_PREFIX):
+    return ()
+  return CN_IMAGE_MIRRORS if machine_region() == "cn" else GLOBAL_IMAGE_MIRRORS
+
+
+def render_registries_override(mirrors):
+  lines = [
+    "[[registry]]",
+    f'prefix = "ghcr.io/{IMAGE_MIRROR_NAMESPACE}"',
+    f'location = "ghcr.io/{IMAGE_MIRROR_NAMESPACE}"',
+  ]
+  for host in mirrors:
+    lines += [
+      "[[registry.mirror]]",
+      f'location = "{host}/{IMAGE_MIRROR_NAMESPACE}"',
+      'pull-from-mirror = "digest-only"',
+    ]
+  return "\n".join(lines) + "\n"
+
+def _pull_image_attempt(image, env, pull_tmp, layers, expected_layers, overlay_dir, existing_overlay, progress, started, cancel):
+  master, slave = pty.openpty()
+  rows = max(200, len(layers) + 20)
+  fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, 400, 0, 0))
+  process = subprocess.Popen(["podman", "pull", image], stdin=subprocess.DEVNULL, stdout=slave, stderr=slave, env=env)
+  os.close(slave)
+  done_blobs = set()
+  skipped_blobs = set()
+  skipped_bytes = 0.0
+  seen_tmp = {}
+  best_blob_got = 0.0
+  best_extract_frac = 0.0
+  shown = started
+  pending = ""
+  lines = []
+  eof = False
+  try:
+    while not eof:
+      if cancel and cancel.is_set():
+        break
+      ready, _, _ = select.select([master], [], [], 0.25)
+      if ready:
+        try:
+          chunk = os.read(master, 65536)
+        except OSError:
+          chunk = b""
+        if not chunk:
+          eof = True
+        else:
+          pending += re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "\n", chunk.decode("utf-8", "replace"))
+          *complete, pending = re.split(r"[\r\n]", pending)
+          for line in (line.strip() for line in complete):
+            if not line:
+              continue
+            bar = PULL_BAR_RE.search(line)
+            done = PULL_DONE_RE.search(line)
+            if bar:
+              lid = bar.group(1)
+              got = float(bar.group(2)) * PULL_UNITS.get(bar.group(3), 1)
+              tot = float(expected_layers[lid]) if lid in expected_layers else float(bar.group(4)) * PULL_UNITS.get(bar.group(5), 1)
+              prev_got = layers[lid][0] if lid in layers else 0.0
+              layers[lid] = (max(prev_got, min(got, tot)), tot)
+            elif done:
+              lid, status = done.group(1), done.group(2)
+              done_blobs.add(lid)
+              if status == "skipped":
+                skipped_blobs.add(lid)
+              if lid in layers:
+                total = layers[lid][1]
+                layers[lid] = (total, total)
+            elif "Copying blob" not in line:
+              lines.append(line)
+      now = time.time()
+      pty_total = sum(value[1] for value in layers.values())
+      pty_got = sum(value[0] for value in layers.values())
+      skipped_bytes = sum(layers[lid][1] for lid in skipped_blobs if lid in layers)
+      tmp_bytes = _track_dir_bytes(pull_tmp, seen_tmp)
+      blob_got = min(pty_total, max(pty_got, skipped_bytes + tmp_bytes)) if pty_total > 0 else float(tmp_bytes)
+      best_blob_got = max(best_blob_got, blob_got)
+      extract_total = int(pty_total * IMAGE_EXTRACT_WEIGHT)
+      layers_to_extract = max(0, len(layers) - len(skipped_blobs))
+      compressed_to_extract = max(0.0, pty_total - skipped_bytes)
+      extracted_layers = len(_overlay_layer_ids(overlay_dir) - existing_overlay)
+      unpacked_bytes = max(0, _proc_write_bytes(process.pid) - tmp_bytes)
+      if pty_total > 0:
+        if layers_to_extract > 0 and compressed_to_extract > 0:
+          extract_frac = max(best_extract_frac, _extract_fraction(extracted_layers, layers_to_extract, unpacked_bytes, compressed_to_extract))
+        else:
+          extract_frac = 1.0
+        best_extract_frac = extract_frac
+        extract_got = int(extract_total * extract_frac)
+        if progress:
+          progress.pulled(best_blob_got, pty_total, skipped=skipped_bytes, extract_done=extract_got, extract_total=extract_total)
+        if now - shown >= 5:
+          shown = now
+          if best_blob_got < pty_total * 0.995:
+            say(f"  image {gib(best_blob_got):6.1f} / {gib(pty_total):.1f} GiB  {best_blob_got / max(now - started, 0.001) / 2**20:6.0f} MiB/s")
+          else:
+            say(f"  image unpacking {min(extracted_layers, layers_to_extract)}/{layers_to_extract} layers ({int(extract_frac * 100)}%)")
+  finally:
+    os.close(master)
+    if cancel and cancel.is_set() and process.poll() is None:
+      process.terminate()
+      try:
+        process.wait(timeout=5)
+      except subprocess.TimeoutExpired:
+        process.kill()
+    rc = process.wait()
+  return rc, skipped_bytes, lines
+
+
+def ensure_image(image, progress=None, expected_layers=None, rid=None, cancel=None):
+  if cancel and cancel.is_set():
+    raise _Cancelled()
   if subprocess.run(["podman", "image", "exists", image]).returncode == 0:
+    if progress:
+      progress.pulled(0, 0, extract_done=0, extract_total=0)
     return
   say(f"Pulling the runtime image {image.split('@')[0]}")
+  if expected_layers is None:
+    expected_layers = expected_image_layers(image)
   # Podman only draws byte progress on a terminal, one redrawn bar per layer,
   # which scrolls into a wall of lines in a narrow window. It draws to a
   # pseudo-terminal here instead, and its bars become the one progress line
   # downloads use. Run from a systemd unit's environment, Podman would also
-  # cap the pull at five minutes, too short for a large image.
-  env = {key: value for key, value in os.environ.items() if key not in ("NOTIFY_SOCKET", "INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID")}
-  master, slave = pty.openpty()
-  fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 400, 0, 0))
-  process = subprocess.Popen(["podman", "pull", image], stdin=subprocess.DEVNULL, stdout=slave, stderr=slave, env=env)
-  os.close(slave)
-  layers = {}
+  # cap the pull at five minutes, too short for a large image. Giving Podman a
+  # private TMPDIR lets us read exact blob bytes as they land (Podman rounds
+  # GiB bars to 0.1 GiB), and tracking overlay commits + disk writes keeps the
+  # bar moving while layers unpack after the network download finishes.
+  base_env = {key: value for key, value in os.environ.items() if key not in ("NOTIFY_SOCKET", "INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID")}
+  overlay_dir = _podman_overlay_dir()
+  staging = ensure_dir(os.path.join(data_dir(), "staging"))
+  mirrors = image_mirrors(image)
+  # Podman falls back to the next mirror only when the manifest is missing. If a
+  # mirror serves the manifest and then fails on a blob, Podman exits 125 without
+  # trying the next mirror, so step down the chain explicitly.
+  attempts = [mirrors[i:] for i in range(len(mirrors) + 1)]
   started = time.time()
-  shown = started
-  pending = ""
+  rc = 1
+  skipped_bytes = 0.0
   lines = []
-  while True:
-    try:
-      chunk = os.read(master, 65536)
-    except OSError:
+  for idx, attempt_mirrors in enumerate(attempts):
+    existing_overlay = _overlay_layer_ids(overlay_dir)
+    layers = {lid: (0.0, float(size)) for lid, size in expected_layers.items()}
+    env = dict(base_env)
+    with tempfile.TemporaryDirectory(prefix="podman-pull-", dir=staging) as pull_tmp:
+      blob_tmp = ensure_dir(os.path.join(pull_tmp, "tmp"))
+      env["TMPDIR"] = blob_tmp
+      if attempt_mirrors:
+        override_path = os.path.join(pull_tmp, "registries.conf")
+        with open(override_path, "w", encoding="utf-8") as handle:
+          handle.write(render_registries_override(attempt_mirrors))
+        env["CONTAINERS_REGISTRIES_CONF_OVERRIDE"] = override_path
+      elif mirrors:
+        env.pop("CONTAINERS_REGISTRIES_CONF_OVERRIDE", None)
+      if rid:
+        update_installing(rid, pull_tmp=os.path.basename(pull_tmp))
+      try:
+        rc, skipped_bytes, lines = _pull_image_attempt(
+          image, env, blob_tmp, layers, expected_layers, overlay_dir, existing_overlay, progress, started, cancel,
+        )
+      finally:
+        if rid:
+          update_installing(rid, pull_tmp="")
+    if cancel and cancel.is_set():
+      raise _Cancelled()
+    if rc == 0:
       break
-    if not chunk:
-      break
-    pending += re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "\n", chunk.decode("utf-8", "replace"))
-    *complete, pending = re.split(r"[\r\n]", pending)
-    for line in (line.strip() for line in complete):
-      if not line:
-        continue
-      bar = PULL_BAR_RE.search(line)
-      done = PULL_DONE_RE.search(line)
-      if bar:
-        layers[bar.group(1)] = (float(bar.group(2)) * PULL_UNITS.get(bar.group(3), 1), float(bar.group(4)) * PULL_UNITS.get(bar.group(5), 1))
-      elif done and done.group(1) in layers:
-        total = layers[done.group(1)][1]
-        layers[done.group(1)] = (total, total)
-      elif "Copying blob" not in line:
-        lines.append(line)
-    now = time.time()
-    if layers and progress:
-      progress.pulled(sum(value[0] for value in layers.values()), sum(value[1] for value in layers.values()))
-    if layers and now - shown >= 5:
-      shown = now
-      got = sum(value[0] for value in layers.values())
-      total = sum(value[1] for value in layers.values())
-      say(f"  {gib(got):6.1f} / {gib(total):.1f} GiB  {got / max(now - started, 0.001) / 2**20:6.0f} MiB/s")
-  os.close(master)
-  if process.wait() != 0:
+    if idx + 1 < len(attempts):
+      next_src = attempts[idx + 1][0] if attempts[idx + 1] else "ghcr.io"
+      say(f"  mirror {attempt_mirrors[0]} failed, retrying via {next_src}")
+  if rc != 0:
     raise LocalError(f"Can't pull {image}" + ("\n" + "\n".join(lines[-5:]) if lines else ""))
   total = sum(value[1] for value in layers.values())
-  say(f"  {gib(total):6.1f} / {gib(total):.1f} GiB  in {time.time() - started:.0f}s")
+  if progress and total > 0:
+    extract_total = int(total * IMAGE_EXTRACT_WEIGHT)
+    progress.pulled(total, total, skipped=skipped_bytes, extract_done=extract_total, extract_total=extract_total)
+    progress.publish(force=True)
+  say(f"  image {gib(total):6.1f} / {gib(total):.1f} GiB  in {time.time() - started:.0f}s")
 
 
 def preflight(runtime, gpu):
@@ -2160,7 +3190,7 @@ def preflight(runtime, gpu):
     if not os.path.isdir("/dev/infiniband"):
       raise LocalError("/dev/infiniband is missing: the RDMA devices of the ConnectX-7 ports are needed (rdma-core)")
     if not shutil.which("rsync"):
-      raise LocalError("rsync is needed to copy the model files to the paired machine: omarchy agent local link setup")
+      raise LocalError("rsync is needed to copy the model files to the paired machine: omarchy models link setup")
 
 
 # Whether this user's services may lock unlimited memory: the manager's default for its units and
@@ -2173,7 +3203,7 @@ def pair_limits(peer):
   limit past its user's, and systemd's user manager takes that from PAM at login, so a limit
   `link setup` just lifted applies after the next login. Checked at admission: a setup is
   prepared and kept even while it can't start yet."""
-  fix = "run: omarchy agent local link setup"
+  fix = "run: omarchy models link setup"
   if subprocess.run(["bash", "-c", MEMLOCK_CHECK], capture_output=True).returncode != 0:
     raise LocalError(f"Locked memory is limited for services here, which RDMA between the two machines needs unlimited; {fix}", short="Locked memory limited: run link setup")
   if pair_ssh(peer, MEMLOCK_CHECK, check=False).returncode != 0:
@@ -2186,11 +3216,12 @@ HTTP_MAX_BYTES = 1 << 20
 
 
 def http_status(url, key=None, timeout=10):
-  headers = {"User-Agent": "omarchy-agent-local"}
+  request = urllib.request.Request(url, headers={"User-Agent": "omarchy-agent-local"})
   if key:
-    headers["Authorization"] = f"Bearer {key}"
+    # Never sent on to wherever a redirect points.
+    request.add_unredirected_header("Authorization", f"Bearer {key}")
   try:
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
       return response.status, response.read(HTTP_MAX_BYTES)
   except urllib.error.HTTPError as error:
     return error.code, b""
@@ -2199,16 +3230,21 @@ def http_status(url, key=None, timeout=10):
 
 
 # stable-diffusion.cpp's sd-server lists itself as sd-cpp-local, never the recipe, so it is
-# checked by the state of the model it loaded instead. acestep.cpp's ace-server loads a model
-# only when asked for a song, so it is checked by the models it found to load.
-STATUS_PATHS = {"sdcpp": "/sdcpp/v1/models/status", "acestep": "/props"}
-ACESTEP_PARTS = ("lm", "embedding", "dit", "vae")
+# checked by the state of the model it loaded instead. acestep.cpp's ace-server, sa3-server and
+# voice-server are checked by the models they discovered under /models.
+STATUS_PATHS = {"sdcpp": "/sdcpp/v1/models/status", "acestep": "/props", "sa3": "/props", "voice": "/props"}
+PROPS_PARTS = {
+  "acestep": ("lm", "embedding", "dit", "vae"),
+  "sa3": ("dit", "decoder", "text_encoder", "tokenizer"),
+  "voice": ("stt", "tts", "vad", "turn"),
+}
 
 
 def post_start_checks(rid, key, runtime=None):
   """The server just started must refuse a request without the key, accept the key and serve
   this recipe: by its OpenAI model list naming the recipe id, for sd-server by its loaded
-  model reporting ready, or for ace-server by its finding every model a song takes."""
+  model reporting ready, or for ace-server / sa3-server / voice-server by its finding every
+  model its kind requires."""
   api = (runtime or {}).get("api", "openai")
   sdcpp = api == "sdcpp"
   base = f"http://127.0.0.1:{port_for(rid)}{STATUS_PATHS[api]}" if api in STATUS_PATHS else f"{endpoint(rid)}/models"
@@ -2226,13 +3262,18 @@ def post_start_checks(rid, key, runtime=None):
     if state != "ready":
       raise LocalError(f"Port {port_for(rid)} reports its image model {state or 'in an unknown state'}, not ready")
     return
-  if api == "acestep":
+  if api in PROPS_PARTS:
     try:
-      found = json.loads(body).get("models", {})
-    except (ValueError, AttributeError):
+      parsed = json.loads(body)
+      found = parsed.get("models") if isinstance(parsed, dict) else None
+    except ValueError:
+      found = None
+    if not isinstance(found, dict):
       found = {}
-    missing = [part for part in ACESTEP_PARTS if not found.get(part)]
+    missing = [part for part in PROPS_PARTS[api] if not found.get(part)]
     if missing:
+      if api == "voice":
+        raise LocalError(f"Port {port_for(rid)} found no {', '.join(missing)} model for voice")
       raise LocalError(f"Port {port_for(rid)} found no {', '.join(missing)} model to make music with")
     return
   try:
@@ -2322,6 +3363,40 @@ def send_warmup(rid, key, warmup, pieces):
       return
 
 
+def _amd_vram_used_bytes(gpu):
+  return int(_read(os.path.join(gpu["sysfs"], "mem_info_vram_used"), "0") or 0)
+
+
+def _amd_gtt_used_bytes(gpu):
+  return int(_read(os.path.join(gpu["sysfs"], "mem_info_gtt_used"), "0") or 0)
+
+
+def _uma_vram_free_gib(gpu, vram_used=None):
+  """Free BIOS-carved UMA VRAM on a unified AMD APU, in GiB (0 for all other GPUs)."""
+  uma = _uma_vram_gib(gpu)
+  if not uma or not gpu.get("sysfs"):
+    return 0.0
+  total = int(_read(os.path.join(gpu["sysfs"], "mem_info_vram_total"), "0") or 0)
+  used = _amd_vram_used_bytes(gpu) if vram_used is None else vram_used
+  return max(0.0, gib(total - used) if total > 0 else uma - gib(used))
+
+
+def _host_ram_need_gib(variant, uma_free_gib):
+  """Linux host RAM needed to start `variant`, given `uma_free_gib` of free BIOS UMA VRAM.
+  At most min(peak_gpu_gib, uma_free_gib) can land in UMA VRAM; host-only allocations plus
+  any GPU spillover into GTT must come from Linux host RAM."""
+  gpu_in_uma = min(max(0.0, variant["peak_gpu_gib"]), max(0.0, uma_free_gib))
+  return max(0.0, start_needs_gib(variant) - gpu_in_uma)
+
+
+def _has_headroom(variant, available, gpu_free, uma_free=0.0):
+  if available < start_needs_gib(variant):
+    return False
+  if uma_free > 0 and available - uma_free < _host_ram_need_gib(variant, uma_free):
+    return False
+  return variant["peak_gpu_gib"] <= 0 or gpu_free >= variant["peak_gpu_gib"]
+
+
 def free_memory(gpu):
   mem = meminfo()
   # Pages a GPU driver has freed wait in its pool (GPUReclaim), which MemAvailable leaves out:
@@ -2329,8 +3404,17 @@ def free_memory(gpu):
   available = gib(mem.get("MemAvailable", 0) + mem.get("GPUReclaim", 0))
   gpu_free = gpu["memory_gib"]
   if gpu.get("sysfs"):
-    used = int(_read(os.path.join(gpu["sysfs"], "mem_info_gtt_used"), "0") or 0) + int(_read(os.path.join(gpu["sysfs"], "mem_info_vram_used"), "0") or 0)
-    gpu_free = gpu["memory_gib"] - gib(used)
+    vram_used = _amd_vram_used_bytes(gpu)
+    if gpu.get("unified"):
+      used = vram_used + _amd_gtt_used_bytes(gpu)
+      gpu_free = max(0.0, gpu["memory_gib"] - gib(used))
+      available += _uma_vram_free_gib(gpu, vram_used=vram_used)
+    else:
+      gpu_free = max(0.0, gpu["memory_gib"] - gib(vram_used))
+  elif gpu["vendor"] == "intel" and discrete_gpu(gpu):
+    vram = xe_vram(gpu["render_node"])
+    if vram:
+      gpu_free = gib(vram[0] - vram[1])
   elif gpu["vendor"] == "intel":
     gpu_free = gpu["memory_gib"] - gib(mem.get("GPUActive", 0))
   elif gpu["vendor"] == "apple":
@@ -2340,6 +3424,11 @@ def free_memory(gpu):
       gpu_free = min(available, max(0.0, gpu["memory_gib"] - gib(used)))
     else:
       gpu_free = min(available, gpu["memory_gib"])
+  elif gpu["vendor"] == "nvidia" and not gpu.get("unified"):
+    lines = _nvidia_smi("memory.free", gpu.get("nvidia_uuid") or gpu.get("nvidia_index"))
+    if lines:
+      with contextlib.suppress(ValueError):
+        gpu_free = round(float(lines[0]) / 1024, 2)
   return available, gpu_free
 
 
@@ -2402,25 +3491,147 @@ def start_needs_gib(variant):
   return variant["peak_ram_gib"]
 
 
+def reclaim_page_cache(need_gib):
+  """Reclaims the page cache a start needs: the shortfall of what's free outside it, if any.
+
+  MemAvailable counts clean cache as free, so fit already treats it as room, but the kernel hands
+  it back only under pressure, page by page. With Omarchy's zram swap (vm.swappiness 150) that
+  pressure compresses apps into zram before it drops the cache, and on unified NVIDIA memory
+  (GB10, N1x) CUDA doesn't count it as reclaimable at all, so a model that fits can fail to load.
+  Reclaiming it first hands the model that memory whole. Where the kernel can't, the start goes
+  ahead as before."""
+  if need_gib <= 0:
+    return
+  mem = meminfo()
+  short = need_gib + RECLAIM_MARGIN_GIB - gib(mem.get("MemFree", 0) + mem.get("GPUReclaim", 0))
+  if short <= 0:
+    return
+  scope = {}
+  exec(FABRIC_SIDE, scope)
+  if scope["reclaim_files"](short * 2**30):
+    say(f"Reclaimed {short:.1f} GiB of file cache for the model")
+
+
+def _pick_to_stop(holders, gap):
+  """Pick the smallest single holder that covers gap, else largest holders until gap is met."""
+  eligible = sorted(((rid, size) for rid, size in holders.items() if size > 0), key=lambda item: item[1], reverse=True)
+  if sum(size for _, size in eligible) < gap:
+    return []
+  for rid, size in reversed(eligible):
+    if size >= gap:
+      return [rid]
+  chosen, freed = [], 0.0
+  for rid, size in eligible:
+    chosen.append(rid)
+    freed += size
+    if freed >= gap:
+      break
+  return chosen
+
+
+def make_room(variant, gpu, profile, keep):
+  """Stop running models as needed so `variant` has enough free RAM and GPU memory to start."""
+  if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > gpu["memory_gib"]:
+    raise gpu_short_error(variant, gpu)
+  peer_gap = 0.0
+  if gpu.get("nodes") == 2:
+    pair_limits(gpu["peer"])
+    peer_avail = gib(pair_python(gpu["peer"], "node()", timeout=10)["ram_available"])
+    peer_gap = max(0.0, variant["peak_ram_gib"] + RESERVE_GIB - peer_avail)
+  available, gpu_free = free_memory(gpu)
+  uma_free = _uma_vram_free_gib(gpu)
+  ram_gap = max(0.0, start_needs_gib(variant) - available)
+  if uma_free > 0:
+    ram_gap = max(ram_gap, _host_ram_need_gib(variant, uma_free) - (available - uma_free))
+  gpu_gap = max(0.0, variant["peak_gpu_gib"] - gpu_free) if variant["peak_gpu_gib"] > 0 else 0.0
+  if ram_gap <= 0 and gpu_gap <= 0 and peer_gap <= 0:
+    return False
+  discrete_vram = discrete_gpu(gpu)
+  has_discrete_nv = any(card.get("vendor") == "nvidia" and not card.get("unified") for card in profile.get("gpus", []))
+  held = {}
+  for rid in known_models():
+    if rid == keep:
+      continue
+    props = unit_props(rid, "ActiveState", "ControlGroup")
+    if props.get("ActiveState") not in ("active", "activating", "reloading") or not props.get("ControlGroup"):
+      continue
+    cgroup = props["ControlGroup"]
+    manifest = load_model(rid) or {}
+    try:
+      model_gpu = choose_gpu(profile, manifest.get("gpu")) if manifest.get("gpu") else choose_gpu(profile)
+    except LocalError:
+      model_gpu = {}
+    need_ram_measure = ram_gap > 0 or peer_gap > 0 or (not discrete_vram and gpu_gap > 0)
+    if need_ram_measure:
+      raw_ram = held_bytes(cgroup)
+      if has_discrete_nv:
+        raw_ram = max(0, raw_ram - held_vram_bytes(cgroup))
+      r = gib(raw_ram)
+    else:
+      r = 0.0
+    if discrete_vram:
+      g = gib(gpu_held_vram_bytes(cgroup, gpu))
+    elif (gpu.get("vendor") != "cpu"
+          and model_gpu.get("vendor") == gpu.get("vendor")
+          and model_gpu.get("render_node") == gpu.get("render_node")
+          and manifest.get("variant", {}).get("peak_gpu_gib", 0) > 0):
+      g = r
+    else:
+      g = 0.0
+    pair_setup = (pair_manifest(rid) if os.path.exists(pair_setup_path(rid)) else manifest).get("pair") or {}
+    p = r if (peer_gap > 0 and pair_setup.get("peer") == gpu.get("peer")) else 0.0
+    held[rid] = (r, g, p)
+  single = [(rid, r + g) for rid, (r, g, p) in held.items()
+            if r >= ram_gap and g >= gpu_gap and p >= peer_gap and (r > 0 or g > 0 or p > 0)]
+  if single:
+    to_stop = [min(single, key=lambda item: item[1])[0]]
+  else:
+    to_stop = []
+    for idx, gap in ((2, peer_gap), (1, gpu_gap), (0, ram_gap)):
+      remaining_gap = gap - sum(held[rid][idx] for rid in to_stop)
+      if remaining_gap > 0:
+        more = _pick_to_stop({rid: sizes[idx] for rid, sizes in held.items() if rid not in to_stop}, remaining_gap)
+        if not more:
+          return False
+        to_stop += more
+  for rid in to_stop:
+    say(f"Stopping {rid} to make room")
+    stop_unit(rid)
+  if to_stop:
+    evict_idle_weights(keep=[keep])
+  return bool(to_stop)
+
+
 def check_headroom(variant, gpu):
-  if variant["peak_gpu_gib"] > gpu["memory_gib"]:
+  if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > gpu["memory_gib"]:
     raise gpu_short_error(variant, gpu)
   if gpu.get("nodes") == 2:
     pair_limits(gpu["peer"])
     peer_headroom(gpu["peer"], variant)
   for _ in range(15):
     available, gpu_free = free_memory(gpu)
-    if available >= start_needs_gib(variant) and gpu_free >= variant["peak_gpu_gib"]:
-      return available, gpu_free
+    uma_free = _uma_vram_free_gib(gpu)
+    if _has_headroom(variant, available, gpu_free, uma_free):
+      reclaim_page_cache(_host_ram_need_gib(variant, uma_free))
+      return free_memory(gpu)
     time.sleep(1)
   running = [rid for rid in known_models() if unit_active(rid)]
   names = [(load_model(rid) or {}).get("recipe", {}).get("name", rid) for rid in running]
   need = start_needs_gib(variant)
-  short = f"{NOT_ENOUGH_MEMORY} (needs {need:g} GiB)"
+  host_need = _host_ram_need_gib(variant, uma_free)
+  host_available = available - uma_free
+  if uma_free > 0 and available >= need and host_available < host_need:
+    short = f"{NOT_ENOUGH_MEMORY} (needs {host_need:g} GiB host RAM)"
+    headline = (f"Not enough free host RAM right now: the model needs {host_need:g} GiB host RAM "
+                f"outside UMA VRAM; {host_available:.1f} GiB host RAM is free.\n")
+  else:
+    short = f"{NOT_ENOUGH_MEMORY} (needs {need:g} GiB)"
+    gpu_detail = (f" and {variant['peak_gpu_gib']:g} GiB GPU-addressable; {available:.1f} GiB RAM and {gpu_free:.1f} GiB GPU are free.\n"
+                  if variant["peak_gpu_gib"] > 0 else f"; {available:.1f} GiB RAM is free.\n")
+    headline = f"Not enough free memory right now: the model needs {need:g} GiB RAM{gpu_detail}"
   raise LocalError(
-    f"Not enough free memory right now: the model needs {need:g} GiB RAM "
-    f"and {variant['peak_gpu_gib']:g} GiB GPU-addressable; {available:.1f} GiB RAM and {gpu_free:.1f} GiB GPU are free.\n"
-    + (f"Local models running: {', '.join(running)} (stop one with: omarchy agent local stop <recipe>)\n" if running else "")
+    headline
+    + (f"Local models running: {', '.join(running)} (stop one with: omarchy models stop <recipe>)\n" if running else "")
     + f"Largest memory users: {top_memory_users()}",
     short=short,
   )
@@ -2471,12 +3682,17 @@ def rank_folder(fileset, rank, runtime):
   return f"{fileset}.{generation}.rank{rank}" if generation else f"{fileset}.rank{rank}"
 
 
-def rank_dir(rid, fileset, rank, home_dir=None, runtime=None):
-  return os.path.join(home_dir or home(), ".local", "share", "omarchy", "agent-local", "models", rid, rank_folder(fileset, rank, runtime))
+def rank_dir(rid, fileset, rank, data_root=None, runtime=None):
+  return os.path.join(data_root or data_dir(), "models", rid, rank_folder(fileset, rank, runtime))
 
 
-def peer_fileset_dir(pair, rid, fileset):
-  return os.path.join(pair["home"], ".local", "share", "omarchy", "agent-local", "models", rid, fileset)
+def peer_data_dir(pair):
+  """The peer's weight directory, which falls back beside its state when its share is protected."""
+  return pair_python(pair["peer"], "data_dir()")
+
+
+def peer_fileset_dir(pair, rid, fileset, data_root=None):
+  return os.path.join(data_root or peer_data_dir(pair), "models", rid, fileset)
 
 
 def pair_env_path(rid):
@@ -2512,6 +3728,11 @@ def peer_headroom(peer, variant):
       f"Not enough free memory on the peer {node['host']}: rank 1 needs {variant['peak_ram_gib']:g} GiB plus {RESERVE_GIB} GiB, {available:.1f} GiB are free there.",
       short=f"{NOT_ENOUGH_MEMORY} on {node['host']} (needs {need:g} GiB)",
     )
+  # Rank 1 loads through CUDA too, so the peer's cache goes the same way, as best it can.
+  short = variant["peak_ram_gib"] + RECLAIM_MARGIN_GIB - gib(node.get("ram_free", 0))
+  if short > 0:
+    with contextlib.suppress(LocalError, ValueError):
+      pair_python(peer, f"reclaim_files({int(short * 2**30)})", timeout=60)
   return available
 
 
@@ -2547,14 +3768,49 @@ def peer_free_gib(manifest):
     return None
 
 
+def variant_memory_gib(variant):
+  """The memory footprint a variant needs: on unified GPUs peak_ram_gib already holds GPU memory
+  (so peak_ram_gib >= peak_gpu_gib); on discrete GPUs VRAM lives apart from host RAM, so the
+  larger of peak_gpu_gib and peak_ram_gib reflects the model's real footprint."""
+  if not variant:
+    return None
+  return max(variant.get("peak_ram_gib", 0), variant.get("peak_gpu_gib", 0))
+
+
+def manifest_discrete_gpu(manifest):
+  gpu_family = (manifest or {}).get("gpu")
+  for gpu in ((manifest or {}).get("profile") or {}).get("gpus") or []:
+    if gpu.get("family") == gpu_family:
+      return not gpu.get("unified", True)
+  return False
+
+
 def memory_used_gib(manifest):
   """The memory a running model holds. An image model's server maps its weights at
   start and reads them in with the first image, so what its start took says
-  nothing: its measured peak does."""
+  nothing: its measured peak does. On a discrete GPU, weights live in VRAM rather
+  than host RAM, so GPU memory leads when larger."""
   observed = manifest.get("observed") or {}
   if manifest_kind(manifest) != "text":
-    return (manifest.get("variant") or {}).get("peak_ram_gib", observed.get("ram_used_gib"))
-  return observed.get("ram_used_gib")
+    variant = manifest.get("variant")
+    if variant:
+      return variant_memory_gib(variant)
+    return observed.get("ram_used_gib")
+  ram = observed.get("ram_used_gib")
+  if manifest_discrete_gpu(manifest):
+    gpu = observed.get("gpu_used_gib")
+    if gpu is not None:
+      return gpu if ram is None else max(ram, gpu)
+  return ram
+
+
+def gpu_used_gib(manifest):
+  """The VRAM a running model holds on a discrete GPU. A media model's server maps
+  weights at start and loads them on demand, so its measured GPU peak stands in."""
+  observed = manifest.get("observed") or {}
+  if manifest_kind(manifest) != "text":
+    return (manifest.get("variant") or {}).get("peak_gpu_gib", observed.get("gpu_used_gib"))
+  return observed.get("gpu_used_gib")
 
 
 def ram_used_gib(manifest, before, after, peer_before, peer_after):
@@ -2594,6 +3850,7 @@ def pair_setup(rid, manifest, runtime, pair):
   local_rank = rank_dir(rid, fileset, 0, runtime=runtime)
   ensure_dir(local_rank)
   peer = pair["peer"]
+  peer_data = peer_data_dir(pair)
   q = shlex.quote
   # Before writing anything: the prepared files on each Spark, and the file set on the peer.
   prepared = runtime["pair"].get("prepared_gib", 0) * 2**30
@@ -2602,7 +3859,7 @@ def pair_setup(rid, manifest, runtime, pair):
   need_disk("this machine", shutil.disk_usage(local_rank).free, prepared - have)
   # Only what this setup reuses counts as already there: its file set and its generation's rank
   # folder, not an older generation that stays until the new setup has started.
-  target, peer_rank = peer_fileset_dir(pair, rid, fileset), rank_dir(rid, fileset, 1, pair["home"], runtime)
+  target, peer_rank = peer_fileset_dir(pair, rid, fileset, peer_data), rank_dir(rid, fileset, 1, peer_data, runtime)
   base = os.path.dirname(target)
   free, present = (pair_ssh(peer, f"mkdir -p {q(base)} && df -B1 --output=avail {q(base)} | tail -1 && du -sbc {q(target)} {q(peer_rank)} 2>/dev/null | tail -1 | cut -f1").stdout.split() + ["0", "0"])[:2]
   need_disk(pair["host"], int(free), sum(record["size"] for record in manifest.get("files", [])) + prepared - int(present))
@@ -2649,8 +3906,11 @@ def pair_worker_start(rid):
   here, there = pair_link(pair)
   # Also here: systemd's restarts after a failure don't pass admission.
   pair_limits(pair["peer"])
-  peer_models = os.path.join(pair["home"], ".local", "share", "omarchy", "agent-local", "models", rid)
-  pair_python(pair["peer"], f"drop_cache({peer_models!r}, '.rank')", timeout=60)
+  peer_data = peer_data_dir(pair)
+  peer_models = os.path.join(peer_data, "models", rid)
+  # The copied file set as well as rank 1's inputs: the SSH sessions that wrote them are charged
+  # outside the user manager's cgroup, so peer_headroom's reclaim doesn't reach their cache.
+  pair_python(pair["peer"], f"drop_cache({peer_models!r}, '')", timeout=60)
   peer_headroom(pair["peer"], variant)
   spec = runtime["pair"]
   def values(rank, side):
@@ -2674,7 +3934,7 @@ def pair_worker_start(rid):
   command = ["podman", "run", "-d", "--replace", "--name", worker_name(rid), "--label", f"org.omarchy.agent-local.recipe={rid}",
              "--network", "host", "--read-only", "--tmpfs", "/tmp", "--cap-drop", "all", "--security-opt", "no-new-privileges", "--device", "nvidia.com/gpu=all", "--device", "/dev/infiniband",
              "--ulimit", "memlock=-1:-1", "--ulimit", "stack=67108864:67108864",
-             "-v", f"{peer_fileset_dir(pair, rid, fileset)}:/models:ro", "-v", rank_mount(runtime, rank_dir(rid, fileset, 1, pair["home"], runtime))]
+             "-v", f"{peer_fileset_dir(pair, rid, fileset, peer_data)}:/models:ro", "-v", rank_mount(runtime, rank_dir(rid, fileset, 1, peer_data, runtime))]
   if run.get("shm_size_gib"):
     command += ["--shm-size", f"{int(run['shm_size_gib'] * 1024)}m"]
   for name, value in sorted(worker.items()):
@@ -2701,14 +3961,14 @@ def pair_remove(manifest, local_only=False):
     return
   rid = manifest["recipe_id"]
   q = shlex.quote
-  base = os.path.join(setup["home"], ".local", "share", "omarchy", "agent-local", "models", rid)
   others = {(load_model(other) or {}).get("pair", {}).get("image_id") for other in known_models() if other != rid}
   # A prepare a cancelled setup left running goes first, here and there, then its files.
   subprocess.run(["podman", "rm", "-f", prepare_name(rid, 0)], capture_output=True)
-  command = f"podman rm -f {q(worker_name(rid))} {q(prepare_name(rid, 1))} >/dev/null 2>&1; rm -rf -- {q(base)}"
-  if setup["image_id"] not in others:
-    command += f"; podman rmi {q(setup['image_id'])} >/dev/null 2>&1"
   try:
+    base = os.path.join(peer_data_dir(setup), "models", rid)
+    command = f"podman rm -f {q(worker_name(rid))} {q(prepare_name(rid, 1))} >/dev/null 2>&1; rm -rf -- {q(base)}"
+    if setup["image_id"] not in others:
+      command += f"; podman rmi {q(setup['image_id'])} >/dev/null 2>&1"
     pair_ssh(setup["peer"], command + "; true", timeout=600)
   except LocalError as error:
     if not local_only:
@@ -2721,7 +3981,7 @@ def pair_remove(manifest, local_only=False):
 
 
 def cmd_link_worker(argv):
-  parser = argparse.ArgumentParser(prog="omarchy agent local link-worker")
+  parser = argparse.ArgumentParser(prog="omarchy models link-worker")
   parser.add_argument("action", choices=("start", "stop"))
   parser.add_argument("recipe")
   args = parser.parse_args(argv)
@@ -2923,7 +4183,7 @@ def root_script(script, *args, peer=None):
 
 
 def cmd_link_setup(argv):
-  parser = argparse.ArgumentParser(prog="omarchy agent local link setup",
+  parser = argparse.ArgumentParser(prog="omarchy models link setup",
                                    description="Prepare this Spark and the one cabled to it to run models across both. Safe to run again.")
   parser.add_argument("peer", nargs="?", help="the other Spark as SSH reaches it now, e.g. user@spark-1234.local (default: the linked one)")
   args = parser.parse_args(argv)
@@ -2933,7 +4193,7 @@ def cmd_link_setup(argv):
   available = link_probe(profile) if not args.peer and not cached_pair(profile) else {}
   peer = args.peer or (cached_pair(profile) or {}).get("peer") or available.get("address")
   if not peer or not PEER_RE.match(peer):
-    raise LocalError("Name the other Spark as SSH reaches it, e.g.: omarchy agent local link setup spark-1234.local")
+    raise LocalError("Name the other Spark as SSH reaches it, e.g.: omarchy models link setup spark-1234.local")
   if not local_ports():
     raise LocalError("No ConnectX-7 port has a link: connect the two Sparks' QSFP ports with a direct cable")
 
@@ -2984,7 +4244,7 @@ def cmd_link(argv):
   if argv[:1] == ["notify"]:
     link_notify(machine_profile())
     return 0
-  parser = argparse.ArgumentParser(prog="omarchy agent local link")
+  parser = argparse.ArgumentParser(prog="omarchy models link")
   parser.add_argument("--json", action="store_true")
   args = parser.parse_args(argv)
   profile = machine_profile()
@@ -2994,10 +4254,10 @@ def cmd_link(argv):
     print(json.dumps(pair or state, indent=2))
     return 0
   if state["state"] == "available":
-    say(f"Another Spark is on the cable: {state['host'] or state['address']}. Set both up with: omarchy agent local link setup")
+    say(f"Another Spark is on the cable: {state['host'] or state['address']}. Set both up with: omarchy models link setup")
     return 0
   if not pair:
-    say("No Spark is linked to this one yet: cable them, then run omarchy agent local link setup <the other Spark>")
+    say("No Spark is linked to this one yet: cable them, then run omarchy models link setup <the other Spark>")
     return 0
   here, there = pair_link(pair)
   say(f"Linked to {pair['host']} at {pair['peer']} ({pair['ram_gib']:.0f} GiB)")
@@ -3010,7 +4270,7 @@ def cmd_link(argv):
 #
 # Before link setup there is no IPv4 on the cable and no key, but IPv6 link-local always works:
 # every host on a cable port answers the all-nodes address. Answers from addresses that aren't
-# this machine's are the other end. The agents panel offers setup when status.json's `link`
+# this machine's are the other end. The local models panel offers setup when status.json's `link`
 # says one is available.
 
 def link_path():
@@ -3097,7 +4357,7 @@ def link_notify(profile):
     name = state["host"] or "another DGX Spark"
     sent = subprocess.run(["omarchy-notification-send", "-g", "󰌘", "--app-name", "Local AI", f"{name} is connected to this Spark",
                            "Set both up to run models across them",
-                           "--exec", "omarchy-launch-floating-terminal-with-presentation", "omarchy-agent-local link setup"],
+                           "--exec", "omarchy-launch-floating-terminal-with-presentation", "omarchy-models link setup"],
                           capture_output=True)
     # Only what reached the desktop counts as announced; a failed send is tried again next time.
     if sent.returncode != 0:
@@ -3173,13 +4433,13 @@ def resolve_model(rid=None, running_only=False):
       raise LocalError("Not a recipe id")
     manifest = load_model(rid)
     if not manifest:
-      raise LocalError(f"{rid} isn't set up. Run: omarchy agent local use {rid}")
+      raise LocalError(f"{rid} isn't set up. Run: omarchy models use {rid}")
     if running_only and not unit_active(rid):
-      raise LocalError(f"{rid} isn't running. Start it with: omarchy agent local start {rid}")
+      raise LocalError(f"{rid} isn't running. Start it with: omarchy models start {rid}")
     return manifest
   manifest = default_model(running_only)
   if not manifest:
-    raise LocalError("No local model is running. Run: omarchy agent local use best" if running_only else "No local model set up. Run: omarchy agent local use best")
+    raise LocalError("No local model is running. Run: omarchy models use best text" if running_only else "No local model set up. Run: omarchy models use best text")
   return manifest
 
 
@@ -3233,10 +4493,17 @@ def clear_error(rid):
     os.unlink(error_path(rid))
 
 
+class LockBusy(Exception):
+  """Another command holds the lock, and the caller said not to wait for it."""
+
+
 class Lock:
   # A command that holds the lock can run another that takes it (update runs use): only the
   # outermost one locks and unlocks the file.
   held = 0
+
+  def __init__(self, wait=True):
+    self.wait = wait
 
   def __enter__(self):
     Lock.held += 1
@@ -3247,7 +4514,11 @@ class Lock:
     try:
       fcntl.flock(Lock.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-      say("Another omarchy agent local command is running; waiting for it")
+      if not self.wait:
+        Lock.held -= 1
+        Lock.handle.close()
+        raise LockBusy() from None
+      say("Another omarchy models command is running; waiting for it")
       fcntl.flock(Lock.handle, fcntl.LOCK_EX)
     return self
 
@@ -3256,6 +4527,40 @@ class Lock:
     if Lock.held == 0:
       fcntl.flock(Lock.handle, fcntl.LOCK_UN)
       Lock.handle.close()
+
+
+# A model unit's hooks: the command each runs the engine by, then the engine's subcommand. Units
+# an older engine wrote run it through Omarchy's wrapper on the user manager's PATH, which needn't
+# hold Omarchy's bin; others name the path of whichever engine wrote them.
+UNIT_HOOK_RE = re.compile(r'^(Exec(?:StartPre|StartPost|StopPost)=-?)(?:"(?:[^"\\]|\\.)*"|/usr/bin/env \S+|\S+) (link-worker|status) ', re.M)
+# Older engines also ordered model units after graphical-session.target, which forced compositor
+# teardown to wait for container stop/removal on logout and shutdown.
+LEGACY_SESSION_ORDER_RE = re.compile(r'^After=graphical-session\.target\n?', re.M)
+
+
+def repair_unit_hooks(wait=True):
+  """Points the hooks of every model unit at this engine and drops legacy session ordering that
+  serialized shutdown ahead of the compositor. A running model keeps its unit as it started; the
+  repaired unit applies from its next start or stop. Under the lock, so a unit that use, update or
+  remove is replacing is never written back; without wait it raises LockBusy rather than waiting.
+  Returns the models changed."""
+  repaired = []
+  with Lock(wait=wait):
+    for rid in known_models():
+      path = quadlet_path(rid)
+      text = _read(path)
+      if not text:
+        continue
+      fixed = UNIT_HOOK_RE.sub(lambda match: f"{match[1]}{_quote(ENGINE)} {match[2]} ", text)
+      fixed = LEGACY_SESSION_ORDER_RE.sub("", fixed)
+      if "\nPull=" not in fixed and "\nImage=" in fixed:
+        fixed = re.sub(r"(\nImage=[^\n]+\n)", r"\1Pull=never\n", fixed, count=1)
+      if fixed != text:
+        write_atomic(path, fixed if fixed.endswith("\n") else fixed + "\n")
+        repaired.append(rid)
+    if repaired:
+      systemctl("daemon-reload")
+  return repaired
 
 
 def write_unit_files(rid, container_text):
@@ -3338,34 +4643,55 @@ def _lookup_recipe(catalog, target):
 
 
 def cmd_use(argv):
-  parser = argparse.ArgumentParser(prog="omarchy agent local use")
+  parser = argparse.ArgumentParser(prog="omarchy models use")
   parser.add_argument("target", help="best, or a recipe id")
+  parser.add_argument("kind", nargs="?", choices=KINDS, help="with best: the kind of model, text, image, video, music or voice")
   parser.add_argument("--ctx", type=int)
   parser.add_argument("--gpu")
   parser.add_argument("--seed", help="reuse matching files from this directory before downloading")
-  parser.add_argument("--detach", action="store_true", help="set it up in the background; the agents panel shows its progress")
+  parser.add_argument("--detach", action="store_true", help="set it up in the background; the local models panel shows its progress")
   args = parser.parse_args(argv)
   catalog = load_catalog()
   profile = machine_profile()
   gpu = choose_gpu(profile, args.gpu) if args.gpu else None
+  if args.target == "best" and args.kind is None:
+    # Every kind has a best of its own, so best alone asks which.
+    say(f"Name the kind of model: omarchy models use best <{'|'.join(KINDS)}>")
+    for kind, field in BEST_FIELDS.items():
+      try:
+        say(f"  {kind}: {resolve_best(catalog, profile, gpu, field=field)[0]}")
+      except LocalError:
+        say(f"  {kind}: none for this machine yet")
+    return 2
+  if args.kind is not None and args.target != "best":
+    raise LocalError(f"A kind goes with best: omarchy models use best {args.kind}")
   if args.target == "best":
-    rid, variant, skipped = resolve_best(catalog, profile, gpu, args.ctx)
-    gpu = recipe_gpu(profile, catalog.recipes[rid], args.gpu, catalog.runtimes.get(catalog.recipes[rid].get("runtime")))
+    best_ctx = args.ctx if args.kind == "text" else None
+    rid, variant, skipped, gpu = resolve_best(catalog, profile, gpu, best_ctx, field=BEST_FIELDS[args.kind])
     for skipped_id, reason in skipped:
       say(f"Skipping {skipped_id}: {reason}")
-    say(f"Best for this machine ({gpu['family']}, {profile['ram_class']} GB): {rid}")
+    say(f"Best {args.kind} model for this machine ({gpu['family']}, {gpu_memory_label(profile, gpu)}): {rid}")
   else:
     rid = args.target
     recipe = _lookup_recipe(catalog, rid)
-    gpu = recipe_gpu(profile, recipe, args.gpu, catalog.runtimes.get(recipe.get("runtime")))
+    gpu = recipe_gpu(profile, recipe, args.gpu, catalog.runtimes.get(recipe.get("runtime")), args.ctx)
     variant, reason = compatibility(catalog, rid, profile, gpu, args.ctx)
     if variant is None:
       raise LocalError(f"{rid} can't run on this machine: {reason}")
+    if recipe.get("experimental"):
+      say(f"{rid} is experimental: kept for trying, and not recommended for any machine")
+    elif recipe.get("retired"):
+      say(f"{rid} is retired: no longer offered or recommended, and kept so a setup of it keeps working")
+  roomy = roomy_variant(catalog.recipes[rid], variant, profile, gpu)
+  if roomy is not variant:
+    say(f"Its largest setup needs {variant['peak_gpu_gib']:g} GiB of the GPU's memory, more than what else uses the card leaves: "
+        f"setting up the one sized for {roomy['peak_gpu_gib']:g} GiB")
+    variant = roomy
   measured_load = load_measurement(catalog, catalog.recipes[rid], profile, gpu).get("load_seconds")
   # Before a detached setup leaves this process, so polkit can still ask in the user's session.
   raise_gpu_memory(variant, gpu, args.detach)
   if args.detach:
-    return detach_use(rid, args, catalog.recipes[rid], measured_load)
+    return detach_use(rid, args, catalog.recipes[rid], measured_load, gpu=gpu, variant=variant)
   # A first setup shows in the panel from now on: waiting for the lock, then
   # downloading, then loading once activate() writes its pending row.
   fresh = load_model(rid) is None
@@ -3401,7 +4727,7 @@ def cmd_use(argv):
     raise
 
 
-def detach_use(rid, args, recipe, measured_load=None):
+def detach_use(rid, args, recipe, measured_load=None, gpu=None, variant=None):
   """Run the setup as a transient user unit, so it outlives the panel or
   terminal that asked for it; its output goes to the journal."""
   unit = install_unit(rid)
@@ -3411,7 +4737,7 @@ def detach_use(rid, args, recipe, measured_load=None):
   systemctl("reset-failed", unit)
   if load_model(rid) is None and installing_idle(rid):
     begin_installing(rid, recipe, measured_load)
-  entry = os.path.join(os.path.dirname(os.path.realpath(__file__)), "omarchy-local-ai")
+  entry = ENGINE
   command = ["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}", f"--description=Set up local model {rid}"]
   # The unit takes these from systemd-run's own environment by name, so the
   # token's value never appears in a process's arguments. The catalog is made
@@ -3423,10 +4749,12 @@ def detach_use(rid, args, recipe, measured_load=None):
     if env.get(name):
       command.append(f"--setenv={name}")
   command += [entry, "use", rid]
-  if args.ctx:
-    command += ["--ctx", str(args.ctx)]
-  if args.gpu:
-    command += ["--gpu", args.gpu]
+  ctx = args.ctx or (variant.get("ctx") if variant else None)
+  if ctx:
+    command += ["--ctx", str(ctx)]
+  gpu_family = args.gpu or (gpu.get("family") if gpu and gpu.get("family") != "cpu" else None)
+  if gpu_family:
+    command += ["--gpu", gpu_family]
   if args.seed:
     command += ["--seed", os.path.abspath(args.seed)]
   result = subprocess.run(command, capture_output=True, text=True, env=env)
@@ -3435,7 +4763,7 @@ def detach_use(rid, args, recipe, measured_load=None):
     if load_model(rid) is None:
       fail_installing(rid, reason)
     raise LocalError(f"Can't start the setup of {rid}: {reason}")
-  say(f"Setting up {rid} in the background; the agents panel shows its progress, or follow it with: journalctl --user -u {unit} -f")
+  say(f"Setting up {rid} in the background; the local models panel shows its progress, or follow it with: journalctl --user -u {unit} -f")
   return 0
 
 
@@ -3453,12 +4781,48 @@ def _use_setup(rid, variant, args, catalog, profile, gpu, fresh, measured_load=N
   say(f"Recipe {rid}: {len(files)} file(s), {gib(sum(f['size'] for f in files)):.1f} GiB{context}")
   for license_name in sorted({f"{f['repo']} ({f['license']})" for f in files}):
     say(f"  weights: {license_name}")
-  progress = Progress(rid=rid if fresh else None)
-  fileset = materialize(rid, files, roles, args.seed, progress)
-  if fresh:
-    # Until the manifest exists, removal knows the image from the record.
-    update_installing(rid, image=runtime["image"])
-  ensure_image(runtime["image"], progress)
+  # A first setup's download shows on its own row, an update's on the model's (update_progress).
+  progress = Progress(rid=rid)
+  image_plan = None
+  has_missing = any(not os.path.isfile(blob_path(record)) for record in files)
+  if has_missing:
+    image_plan = expected_image_layers(runtime["image"])
+    if image_plan:
+      progress.expect_image(sum(image_plan.values()))
+  if has_missing and image_plan:
+    if fresh:
+      # Until the manifest exists, removal knows the image from the record.
+      update_installing(rid, image=runtime["image"])
+    stop_image = threading.Event()
+    stop_weights = threading.Event()
+    def _pull_image():
+      try:
+        ensure_image(runtime["image"], progress, expected_layers=image_plan, rid=rid, cancel=stop_image)
+      except BaseException:
+        stop_weights.set()
+        raise
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as image_pool:
+      image_future = image_pool.submit(_pull_image)
+      try:
+        fileset = materialize(rid, files, roles, args.seed, progress, cancel=stop_weights)
+      except _Cancelled:
+        # The image pull failed and cancelled the weights download; surface the pull's error.
+        image_future.result()
+        raise
+      except BaseException:
+        stop_image.set()
+        try:
+          image_future.result()
+        except BaseException:
+          pass
+        raise
+      image_future.result()
+  else:
+    fileset = materialize(rid, files, roles, args.seed, progress)
+    if fresh:
+      # Until the manifest exists, removal knows the image from the record.
+      update_installing(rid, image=runtime["image"])
+    ensure_image(runtime["image"], progress, expected_layers=image_plan, rid=rid)
   key = ensure_key()
   if runtime.get("pair"):
     if not profile.get("pair"):
@@ -3480,6 +4844,9 @@ def _use_setup(rid, variant, args, catalog, profile, gpu, fresh, measured_load=N
     "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     "measured_load_seconds": measured_load,
   }
+  if variant != compatibility(catalog, rid, profile, gpu, variant.get("ctx"))[0]:
+    # Set up for the room the card had: kept, so the larger variant isn't offered as an update.
+    manifest["variant_for_room"] = True
   if runtime.get("pair"):
     pair_setup(rid, manifest, runtime, profile["pair"])
   _, _, _, skipped = server_invocation(runtime, recipe, variant, roles, rid)
@@ -3509,7 +4876,7 @@ def _use_setup(rid, variant, args, catalog, profile, gpu, fresh, measured_load=N
         first = "Stop another model, then press"
       else:
         first = "Then press"
-      say(f"{first} play in the agents panel or run: omarchy agent local start {rid}")
+      say(f"{first} play in the local models panel or run: omarchy models start {rid}")
       say(f"Manifest: {path}")
       return 0
   activate(manifest, recipe, runtime, gpu, key, catalog, profile)
@@ -3538,21 +4905,34 @@ def refresh_list_cache(catalog, profile):
 
 
 def cmd_list(argv):
-  parser = argparse.ArgumentParser(prog="omarchy agent local list")
+  parser = argparse.ArgumentParser(prog="omarchy models list")
   parser.add_argument("--json", action="store_true")
+  parser.add_argument("--experimental", action="store_true", help="also list the experimental models, which are kept for trying by name")
+  parser.add_argument("--retired", action="store_true", help="also list the retired models, which are no longer offered")
   args = parser.parse_args(argv)
   profile = machine_profile()
   catalog = load_catalog()
-  rows = recipe_listing(catalog, profile, running_models())
+  running = running_models()
+  rows = recipe_listing(catalog, profile, running)
+  # The panel's cache stays the default listing, whatever this one shows.
   write_list_cache(rows)
+  if args.experimental or args.retired:
+    rows = recipe_listing(catalog, profile, running, experimental=args.experimental, retired=args.retired)
   if args.json:
     print(json.dumps(rows, indent=2))
     return 0
-  gpu = profile["gpus"][0]["family"] if profile["gpus"] else "no GPU"
+  try:
+    primary = choose_gpu(profile)
+  except LocalError:
+    primary = profile["gpus"][0] if profile["gpus"] else None
+  gpu = primary["family"] if primary else "no GPU"
+  mem_desc = (f"{primary['vram_class']} GB VRAM, {profile['ram_class']} GB RAM"
+              if primary and not primary.get("unified") and primary.get("vram_class") is not None
+              else f"{profile['ram_class']} GB")
   paired = f" · linked to {profile['pair']['host']}" if profile.get("pair") else ""
-  say(f"This machine: {gpu}, {profile['ram_class']} GB, {profile['platform']}{paired}")
+  say(f"This machine: {gpu}, {mem_desc}, {profile['platform']}{paired}")
   for row in rows:
-    marks = [mark for mark, on in (("best", row["best"]), ("running", row["active"]), ("installed", row["installed"])) if on]
+    marks = [mark for mark, on in (("best", row["best"]), ("experimental", row["experimental"]), ("retired", row["retired"]), ("running", row["active"]), ("installed", row["installed"])) if on]
     tier = f" · third-party ({row['publisher']})" if row["tier"] == "third-party" else ""
     say(f"{'●' if row['available'] else '○'} {row['id']}{' [' + ', '.join(marks) + ']' if marks else ''}")
     say(f"    {row['name']} on {row['runtime']}{tier}")
@@ -3574,10 +4954,10 @@ def start_fit(manifest, profile):
     gpu = choose_gpu(profile, manifest.get("gpu"))
   except LocalError as error:
     return False, error.short
-  if variant["peak_gpu_gib"] > gpu["memory_gib"]:
+  if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > gpu["memory_gib"]:
     return False, gpu_short_error(variant, gpu).short
   available, gpu_free = free_memory(gpu)
-  if available >= start_needs_gib(variant) and gpu_free >= variant["peak_gpu_gib"]:
+  if _has_headroom(variant, available, gpu_free, _uma_vram_free_gib(gpu)):
     return True, ""
   return False, "Not enough memory"
 
@@ -3628,7 +5008,16 @@ def add_clip_lengths(record, catalog, profile, pending=None):
     others = {other_id: held for other_id, held in holding.items() if other_id != rid}
     room = gpu["memory_gib"] - sum(peak_gpu for other_card, peak_gpu, _ in others.values() if other_card == card)
     if gpu.get("unified"):
-      room = min(room, profile["ram_gib"] - RESERVE_GIB - sum(peak_ram for _, _, peak_ram in others.values()))
+      room = min(room, profile["ram_gib"] + _uma_vram_gib(gpu) - RESERVE_GIB - sum(peak_ram for _, _, peak_ram in others.values()))
+    elif gpu.get("vendor") == "nvidia":
+      _, gpu_free = free_memory(gpu)
+      managed_used = sum(
+        gib(held_vram_bytes(cg))
+        for mid, (other_card, _, _) in holding.items()
+        if other_card == card and (cg := unit_props(mid, "ControlGroup").get("ControlGroup"))
+      )
+      overhead = max(0.0, gpu["memory_gib"] - gpu_free - managed_used)
+      room = max(0.0, room - overhead)
     model["max_seconds"] = clip_seconds(recipe["video"], manifest["variant"]["peak_gpu_gib"], room)
 
 
@@ -3646,7 +5035,12 @@ def model_record(rid, manifest, profile):
   vendor = recipe.get("vendor", "")
   observed = manifest.get("observed") or {}
   if observed:
-    observed = {**observed, "ram_used_gib": memory_used_gib(manifest)}
+    gpu_used = gpu_used_gib(manifest)
+    observed = {
+      **observed,
+      "ram_used_gib": memory_used_gib(manifest),
+      **({"gpu_used_gib": gpu_used} if gpu_used is not None else {}),
+    }
   fits, fit_reason = (True, "") if unit in ("active", "activating", "deactivating", "removing") else start_fit(manifest, profile)
   error = _read(error_path(rid))
   # A memory refusal isn't a failure to show: play is greyed out with its
@@ -3655,6 +5049,11 @@ def model_record(rid, manifest, profile):
     error = ""
   if not error and unit == "failed":
     error = "Stopped unexpectedly"
+  try:
+    model_gpu = choose_gpu(profile, manifest.get("gpu")) if manifest.get("gpu") else choose_gpu(profile)
+  except LocalError:
+    model_gpu = {}
+  memory_kind = "vram" if (discrete_gpu(model_gpu) and manifest["variant"]["peak_gpu_gib"] > 0) else "ram"
   return {
     # Why the last start failed, shown where the progress bar was.
     "error": error,
@@ -3664,10 +5063,12 @@ def model_record(rid, manifest, profile):
     # Whether the other machines on the tailnet can use it.
     "shared": rid in shared_recipes(),
     "recipe": rid,
-    # text or image: rows without it are text models.
+    # text, image, video or music: rows without it are text models.
     "kind": recipe_kind(recipe),
+    "memory_kind": memory_kind,
     # An image model that edits by instruction.
     "edit": bool(recipe.get("edit")),
+    **({"vocals": bool(recipe.get("vocals", True))} if recipe_kind(recipe) == "music" else {}),
     "name": recipe.get("name", rid),
     "vendor": vendor,
     "runtime": manifest["runtime_id"],
@@ -3707,6 +5108,9 @@ def pending_update(manifest, catalog, profile):
     variant, _ = compatibility(catalog, rid, profile, gpu, manifest["variant"].get("ctx"))
     if variant is None:
       return None
+    # A variant set up for the room the card had stays while the recipe still lists it.
+    if manifest.get("variant_for_room") and manifest["variant"] in recipe.get("variant", []):
+      variant = manifest["variant"]
     change = {
       # By digest: an image that only moved to another name is the same image.
       "image": runtime["image"].rpartition("@")[2] != manifest["image"].rpartition("@")[2],
@@ -3719,6 +5123,8 @@ def pending_update(manifest, catalog, profile):
       # A pair's workers are started from its manifest's own pair table, not the unit.
       change["settings"] = (runtime.get("pair") != manifest["runtime"].get("pair")
                             or runtime.get("warmup") != manifest["runtime"].get("warmup")
+                            # What the agent overlays are written from, beside the server's own settings.
+                            or recipe.get("reasoning_efforts") != manifest["recipe"].get("reasoning_efforts")
                             or render_container(rid, recipe, dict(runtime, image=manifest["image"]), variant, *setup)
                             != render_container(rid, manifest["recipe"], dict(manifest["runtime"], image=manifest["image"]), manifest["variant"], *setup))
   except (LocalError, KeyError, TypeError):
@@ -3763,7 +5169,7 @@ def registry_json(url, accept, timeout=15):
       query = urllib.parse.urlencode({key: challenge[key] for key in ("service", "scope") if key in challenge})
       token = http_json(f"{challenge['realm']}?{query}", timeout)
       headers["Authorization"] = f"Bearer {token.get('token') or token.get('access_token')}"
-    except (urllib.error.URLError, TimeoutError, ValueError) as error:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError) as error:
       raise LocalError(f"Can't read {url}: {error}")
   raise LocalError(f"Can't read {url}")
 
@@ -3771,18 +5177,31 @@ def registry_json(url, accept, timeout=15):
 IMAGE_MANIFESTS = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
 
 
-def image_layers(image):
-  """The compressed layers of a pinned image, by digest, as its registry lists them."""
-  name, _, digest = image.rpartition("@")
-  registry, _, repo = name.partition("/")
-  manifest = registry_json(f"https://{registry}/v2/{repo}/manifests/{digest}", IMAGE_MANIFESTS)
+def _fetch_image_layers_from(host, repo, digest, image):
+  manifest = registry_json(f"https://{host}/v2/{repo}/manifests/{digest}", IMAGE_MANIFESTS)
   if "manifests" in manifest:
     arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(os.uname().machine, os.uname().machine)
     entry = next((m for m in manifest["manifests"] if (m.get("platform") or {}).get("architecture") == arch), None)
     if entry is None:
       raise LocalError(f"{image} has no build for {arch}")
-    manifest = registry_json(f"https://{registry}/v2/{repo}/manifests/{entry['digest']}", IMAGE_MANIFESTS)
+    manifest = registry_json(f"https://{host}/v2/{repo}/manifests/{entry['digest']}", IMAGE_MANIFESTS)
   return {layer["digest"]: int(layer["size"]) for layer in manifest.get("layers", [])}
+
+
+def image_layers(image):
+  """The compressed layers of a pinned image, by digest, trying mirrors before ghcr.io."""
+  name, _, digest = image.rpartition("@")
+  registry, _, repo = name.partition("/")
+  hosts = [*image_mirrors(image), registry]
+  last_error = None
+  for host in hosts:
+    try:
+      return _fetch_image_layers_from(host, repo, digest, image)
+    except LocalError as error:
+      if "has no build for" in str(error):
+        raise
+      last_error = error
+  raise last_error
 
 
 def update_download_bytes(manifest, recipe, runtime):
@@ -3852,20 +5271,45 @@ def status_record(catalog, profile):
   # follows the catalog, so a recipe that gains a vendor marks the models
   # already set up from it.
   for rid, row in models.items():
-    vendor = (catalog.recipes.get(rid) or {}).get("vendor", "")
+    cat = catalog.recipes.get(rid) or {}
+    vendor = cat.get("vendor", "")
     if vendor:
       row["vendor"] = vendor
+    if recipe_kind(cat) == "music" and "vocals" in cat:
+      row["vocals"] = bool(cat["vocals"])
     row.update(update_fields(rid, load_model(rid), catalog, profile))
+    # An update under way: how far its download has got, until it's done.
+    record = load_installing(rid)
+    if record is not None and row["updating"]:
+      row["update_progress"] = install_row(rid, record)["install"]
   for rid in installing_models():
     record = load_installing(rid)
     if record is not None and rid not in models:
-      models[rid] = install_row(rid, record)
+      row = install_row(rid, record)
+      cat = catalog.recipes.get(rid) or {}
+      if recipe_kind(cat) == "music" and "vocals" in cat:
+        row["vocals"] = bool(cat["vocals"])
+      models[rid] = row
+  vram_fields = {}
+  try:
+    primary_gpu = choose_gpu(profile)
+    if discrete_gpu(primary_gpu) and primary_gpu.get("memory_gib", 0) > 0:
+      _, vram_free = free_memory(primary_gpu)
+      vram_device = primary_gpu.get("nvidia_uuid") or primary_gpu.get("nvidia_index") or primary_gpu.get("pdev")
+      vram_fields = {
+        "vram_total_gib": round(primary_gpu["memory_gib"], 1),
+        "vram_free_gib": round(vram_free, 1),
+        **({"vram_device": str(vram_device)} if vram_device is not None else {}),
+      }
+  except LocalError:
+    pass
   record = {
     "models": models,
     # Why sharing on the tailnet isn't working, for the panel to show.
     "share_error": _read(share_error_path()),
     "last": last_model_id(),
     "ram_total_gib": round(gib(meminfo().get("MemTotal", 0)), 1),
+    **vram_fields,
     "best": None,
     # A Spark on the cable: none, available (not set up yet: address, host) or linked (host).
     "link": {"state": "linked", "host": profile["pair"]["host"]} if profile.get("pair") else link_state(),
@@ -3878,7 +5322,7 @@ def status_record(catalog, profile):
 
 
 def write_status(catalog, profile, transitions=None, pending=None, publish=True):
-  """Rewrite status.json, which the agents panel watches. `transitions` reports
+  """Rewrite status.json, which the local models panel watches. `transitions` reports
   a start or stop before systemd reaches it, so a click shows at once;
   `pending` describes a model being set up before its manifest is saved.
 
@@ -3920,8 +5364,143 @@ def write_status(catalog, profile, transitions=None, pending=None, publish=True)
     return record
 
 
+def _nvidia_compute_vram_bytes(pids, device=None):
+  if not pids:
+    return 0
+  wanted = set(pids)
+  argv = ["nvidia-smi"]
+  if device is not None:
+    argv += ["-i", str(device)]
+  argv += ["--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"]
+  try:
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+  except (OSError, subprocess.SubprocessError):
+    return 0
+  if result.returncode != 0:
+    return 0
+  total = 0
+  for line in result.stdout.splitlines():
+    parts = [part.strip() for part in line.split(",")]
+    if len(parts) < 2 or parts[0] not in wanted:
+      continue
+    with contextlib.suppress(ValueError):
+      total += int(float(parts[1]) * 2**20)
+  return total
+
+
+def held_bytes(cgroup, cgroup_root="/sys/fs/cgroup", proc="/proc"):
+  """What the processes of one cgroup hold now that the machine can't take back: their anonymous
+  memory, the GPU memory mapped from system RAM (GTT) that the driver charges to no cgroup,
+  counted once per GPU client however many descriptors, or processes forked after opening the
+  GPU, share it, and any discrete NVIDIA VRAM held by those processes (a discrete AMD card's VRAM
+  is charged as drm-memory-vram, which this leaves out like any VRAM). The file cache they read
+  weights through isn't held: the kernel counts it as available, and frees it under pressure."""
+  base = os.path.join(cgroup_root, cgroup.lstrip("/"))
+  held = 0
+  for line in _read(os.path.join(base, "memory.stat")).splitlines():
+    key, _, value = line.partition(" ")
+    if key == "anon" and value.strip().isdigit():
+      held += int(value)
+  pids = []
+  for folder, _, files in os.walk(base):
+    if "cgroup.procs" in files:
+      pids += [pid for pid in _read(os.path.join(folder, "cgroup.procs")).split() if pid.isdigit()]
+  clients = {}
+  for pid in pids:
+    try:
+      names = os.listdir(os.path.join(proc, pid, "fdinfo"))
+    except OSError:
+      continue
+    for name in names:
+      fields = {}
+      for line in _read(os.path.join(proc, pid, "fdinfo", name)).splitlines():
+        key, _, value = line.partition(":")
+        fields[key] = value.strip()
+      client = fields.get("drm-client-id")
+      gtt = fields.get("drm-memory-gtt", "").split()
+      if client and gtt and gtt[0].isdigit():
+        clients[(fields.get("drm-pdev", ""), client)] = int(gtt[0]) * (1024 if gtt[1:] == ["KiB"] else 2**20 if gtt[1:] == ["MiB"] else 1)
+  return held + sum(clients.values()) + _nvidia_compute_vram_bytes(pids)
+
+
+def held_vram_bytes(cgroup, cgroup_root="/sys/fs/cgroup", device=None):
+  """Discrete NVIDIA VRAM held by the processes of one cgroup."""
+  base = os.path.join(cgroup_root, cgroup.lstrip("/"))
+  pids = []
+  for folder, _, files in os.walk(base):
+    if "cgroup.procs" in files:
+      pids += [pid for pid in _read(os.path.join(folder, "cgroup.procs")).split() if pid.isdigit()]
+  return _nvidia_compute_vram_bytes(pids, device=device)
+
+
+# What each driver calls a client's VRAM in fdinfo: amdgpu's drm-memory-vram, xe's resident vram0.
+FDINFO_VRAM_KEYS = ("drm-memory-vram", "drm-resident-vram0")
+
+
+def drm_held_vram_bytes(cgroup, pdev, cgroup_root="/sys/fs/cgroup", proc="/proc"):
+  """Discrete AMD or Intel VRAM held by the processes of one cgroup on the card at PCI address
+  `pdev`, from each GPU client's VRAM in fdinfo, counted once per client however many descriptors
+  share it."""
+  base = os.path.join(cgroup_root, cgroup.lstrip("/"))
+  clients = {}
+  for folder, _, files in os.walk(base):
+    if "cgroup.procs" not in files:
+      continue
+    for pid in _read(os.path.join(folder, "cgroup.procs")).split():
+      try:
+        names = os.listdir(os.path.join(proc, pid, "fdinfo")) if pid.isdigit() else []
+      except OSError:
+        continue
+      for name in names:
+        fields = {}
+        for line in _read(os.path.join(proc, pid, "fdinfo", name)).splitlines():
+          key, _, value = line.partition(":")
+          fields[key] = value.strip()
+        client = fields.get("drm-client-id")
+        vram = next((fields[key] for key in FDINFO_VRAM_KEYS if key in fields), "").split()
+        if client and fields.get("drm-pdev") == pdev and vram and vram[0].isdigit():
+          clients[client] = int(vram[0]) * (1024 if vram[1:] == ["KiB"] else 2**20 if vram[1:] == ["MiB"] else 1)
+  return sum(clients.values())
+
+
+def gpu_held_vram_bytes(cgroup, gpu):
+  """The VRAM one cgroup holds on a discrete GPU, from the driver of its vendor."""
+  if gpu.get("vendor") in ("amd", "intel"):
+    return drm_held_vram_bytes(cgroup, gpu.get("pdev", ""))
+  return held_vram_bytes(cgroup, device=gpu.get("nvidia_uuid") or gpu.get("nvidia_index"))
+
+
+def cmd_memory(argv):
+  """What each running model holds now, in GiB, for the panel's memory bar: observed.ram_used_gib
+  is what it took to load, and an idle model may since have let much of that go. On a discrete
+  GPU, reports VRAM held so the figure matches the card's VRAM pool."""
+  parser = argparse.ArgumentParser(prog="omarchy models memory")
+  parser.add_argument("--json", action="store_true")
+  args = parser.parse_args(argv)
+  profile = machine_profile()
+  held = {}
+  for rid in known_models():
+    props = unit_props(rid, "ActiveState", "ControlGroup")
+    if props.get("ActiveState") in ("active", "activating", "reloading") and props.get("ControlGroup"):
+      manifest = load_model(rid) or {}
+      try:
+        gpu = choose_gpu(profile, manifest.get("gpu")) if manifest.get("gpu") else choose_gpu(profile)
+      except LocalError:
+        gpu = {}
+      if discrete_gpu(gpu):
+        held[rid] = round(gib(gpu_held_vram_bytes(props["ControlGroup"], gpu)), 1)
+      else:
+        held[rid] = round(gib(held_bytes(props["ControlGroup"])), 1)
+  if args.json:
+    print(json.dumps(held))
+  else:
+    for rid, value in held.items():
+      say(f"{rid}: {value:.1f} GiB")
+  return 0
+
+
 def cmd_status(argv):
-  parser = argparse.ArgumentParser(prog="omarchy agent local status")
+  parser = argparse.ArgumentParser(prog="omarchy models status")
   parser.add_argument("--json", action="store_true")
   parser.add_argument("--write", action="store_true", help=argparse.SUPPRESS)
   parser.add_argument("--started", metavar="RECIPE", help=argparse.SUPPRESS)
@@ -3951,7 +5530,7 @@ def cmd_status(argv):
     print(json.dumps(record, indent=2))
     return 0
   if not record["models"]:
-    say("No local model has been set up. Run: omarchy agent local use best")
+    say("No local model has been set up. Run: omarchy models use best text")
     return 0
   for rid, model in record["models"].items():
     state = {"active": "running", "activating": "loading", "deactivating": "stopping"}.get(model["unit"], model["unit"])
@@ -3959,14 +5538,14 @@ def cmd_status(argv):
     say(f"  endpoint {model['endpoint']} · model id {rid}" + (f" · context {model['ctx']}" if model["ctx"] else f" · {model['kind']}"))
     if model.get("update"):
       size = f", {gib(model['update']['download_bytes']):.1f} GiB to download" if model["update"].get("download_bytes") else ""
-      say(f"  update available ({update_summary(model['update'])}{size}): omarchy agent local update {rid}")
+      say(f"  update available ({update_summary(model['update'])}{size}): omarchy models update {rid}")
     if model["unit"] == "failed":
       say(f"  last failure: {model['result']}")
       tail = journal_tail(rid, 5)
       if tail:
         say("  " + tail.replace("\n", "\n  "))
   if record["best"] and record["best"] not in record["models"]:
-    say(f"The recommendation for this machine is {record['best']}: omarchy agent local use best")
+    say(f"The recommendation for this machine is {record['best']}: omarchy models use best text")
   return 0
 
 
@@ -3979,9 +5558,9 @@ def cmd_update(argv):
   """Set a model up again from the catalog, when the catalog has moved on from the one it was set
   up from. The setup is use's: the old one keeps running until the new one has started, files
   that didn't change aren't fetched again, and a model that was stopped is stopped again after."""
-  parser = argparse.ArgumentParser(prog="omarchy agent local update")
+  parser = argparse.ArgumentParser(prog="omarchy models update")
   parser.add_argument("recipe", nargs="?", help="the model to update (default: every one with an update)")
-  parser.add_argument("--detach", action="store_true", help="update in the background; the agents panel shows it")
+  parser.add_argument("--detach", action="store_true", help="update in the background; the local models panel shows it")
   args = parser.parse_args(argv)
   catalog = load_catalog()
   profile = machine_profile()
@@ -3996,9 +5575,13 @@ def cmd_update(argv):
     if args.detach:
       detach_update(rid, catalog, profile)
       continue
-    # Shown as updating from now on, while it waits for another setup too.
+    # Shown as updating from now on, while it waits for another setup too, with
+    # its progress from the first moment: waiting, then the download, which
+    # use publishes, then the reload, which activate reports as the model's own.
     marker = f"{os.getpid()}\n"
     write_atomic(updating_path(rid), marker)
+    if installing_idle(rid):
+      begin_installing(rid, (load_model(rid) or {}).get("recipe") or {})
     write_status(catalog, profile)
     try:
       # One locked step with use's own: whether it runs and which model is the default are read
@@ -4022,6 +5605,7 @@ def cmd_update(argv):
       # Another update of the same model that took the marker over keeps it.
       if _read(updating_path(rid)) == marker.strip():
         os.unlink(updating_path(rid))
+        clear_installing(rid)
       write_status(catalog, profile)
   return status
 
@@ -4036,7 +5620,9 @@ def detach_update(rid, catalog, profile):
   systemctl("reset-failed", unit)
   # The panel shows it from now on; the unit's own process takes the marker over.
   write_atomic(updating_path(rid), "detached\n")
-  entry = os.path.join(os.path.dirname(os.path.realpath(__file__)), "omarchy-local-ai")
+  if installing_idle(rid):
+    begin_installing(rid, (load_model(rid) or {}).get("recipe") or {})
+  entry = ENGINE
   command = ["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}", f"--description=Update local model {rid}"]
   env = dict(os.environ)
   if env.get("OMARCHY_LOCAL_AI_CATALOG"):
@@ -4050,20 +5636,30 @@ def detach_update(rid, catalog, profile):
       os.unlink(updating_path(rid))
     except OSError:
       pass
+    clear_installing(rid)
     raise LocalError(f"Can't start the update of {rid}: {(result.stderr.strip().splitlines() or ['systemd-run failed'])[-1]}")
   write_status(catalog, profile)
-  say(f"Updating {rid} in the background; the agents panel shows it, or follow it with: journalctl --user -u {unit} -f")
+  say(f"Updating {rid} in the background; the local models panel shows it, or follow it with: journalctl --user -u {unit} -f")
 
 
 def cmd_stop(argv):
-  parser = argparse.ArgumentParser(prog="omarchy agent local stop")
-  parser.add_argument("recipe", nargs="?", help="the model to stop (default: every running one)")
+  parser = argparse.ArgumentParser(prog="omarchy models stop")
+  parser.add_argument("recipes", nargs="*", metavar="recipe", help="the models to stop (default: every running one)")
+  parser.add_argument("--unless-used", action="store_true", help="leave running a model an app holds or a tailnet machine uses")
   args = parser.parse_args(argv)
   catalog = load_catalog()
   profile = machine_profile()
-  targets = [resolve_model(args.recipe)["recipe_id"]] if args.recipe else sorted(running_models())
+  targets = list(dict.fromkeys(resolve_model(rid)["recipe_id"] for rid in args.recipes)) if args.recipes else sorted(running_models())
+  # A model held stays held through the stop: an app taking a hold meanwhile waits for it.
+  held = []
+  if args.unless_used:
+    kept = [rid for rid in targets if not hold_exclusively(rid, held)]
+    targets = [rid for rid in targets if rid not in kept]
+    for rid in kept:
+      say(f"{rid} is in use; leaving it running")
   if not targets:
-    say("No local model is running")
+    if not args.unless_used:
+      say("No local model is running")
     return 0
   # A model takes seconds to let go of its memory; the panel says so meanwhile.
   write_status(catalog, profile, {rid: "deactivating" for rid in targets})
@@ -4081,9 +5677,65 @@ def cmd_stop(argv):
   return 0
 
 
+# ---------------------------------------------------------------- holds
+#
+# An app using a model holds it: `hold` keeps a shared lock on the model's hold file until its
+# standard input closes, which it does when the app quits or dies, so a crashed app never keeps
+# a model running. The share proxy holds a model the same way for each tailnet request it relays.
+# `stop --unless-used` stops only what it can lock exclusively, and what no tailnet machine has
+# used lately.
+
+
+def hold_path(rid):
+  return os.path.join(state_dir(), "holds", rid)
+
+
+def hold_exclusively(rid, handles):
+  """Whether nothing uses the model: no app holds it, nor did a tailnet machine lately. The
+  exclusive lock that says so is kept in handles until the caller is done."""
+  try:
+    with open(clients_path()) as file:
+      if json.load(file).get("models", {}).get(rid, 0) > 0:
+        return False
+  except (OSError, ValueError):
+    pass
+  ensure_dir(os.path.dirname(hold_path(rid)))
+  handle = open(hold_path(rid), "a")
+  try:
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+  except BlockingIOError:
+    handle.close()
+    return False
+  handles.append(handle)
+  return True
+
+
+@contextlib.contextmanager
+def holding(rids):
+  ensure_dir(os.path.join(state_dir(), "holds"))
+  handles = [open(hold_path(rid), "a") for rid in rids]
+  try:
+    for handle in handles:
+      fcntl.flock(handle, fcntl.LOCK_SH)
+    yield
+  finally:
+    for handle in handles:
+      handle.close()
+
+
+def cmd_hold(argv):
+  parser = argparse.ArgumentParser(prog="omarchy models hold", description="Hold models as in use until standard input closes, so stop --unless-used leaves them running")
+  parser.add_argument("recipes", nargs="+", metavar="recipe", help="the models to hold")
+  args = parser.parse_args(argv)
+  with holding([resolve_model(rid)["recipe_id"] for rid in args.recipes]):
+    sys.stdin.buffer.read()
+  return 0
+
+
 def cmd_start(argv):
-  parser = argparse.ArgumentParser(prog="omarchy agent local start")
+  parser = argparse.ArgumentParser(prog="omarchy models start")
   parser.add_argument("recipe", nargs="?", help="the model to start (default: the last one started)")
+  parser.add_argument("--make-room", action="store_true", help="stop running models if needed to free memory")
   args = parser.parse_args(argv)
   catalog = load_catalog()
   profile = machine_profile()
@@ -4099,28 +5751,40 @@ def _start(args, catalog, profile):
   if unit_active(rid):
     say(f"{rid} is already running at {endpoint(rid)}")
     return 0
+  # Here too, not only at refresh: refresh may be what the old hooks failed to run.
+  repair_unit_hooks()
   gpu = choose_gpu(profile, manifest["gpu"])
   # Shown as loading from the click on; the memory checks below take seconds.
   clear_error(rid)
+  with contextlib.suppress(FileNotFoundError):
+    os.unlink(stop_requested_path(rid))
   started = time.time()
   write_status(catalog, profile, {rid: "activating"})
   evict_idle_weights(keep=[rid])
   try:
+    if getattr(args, "make_room", False) and make_room(manifest["variant"], gpu, profile, keep=rid):
+      write_status(catalog, profile, {rid: "activating"})
     before_ram, before_gpu = check_headroom(manifest["variant"], gpu)
+    if manifest.get("image"):
+      ensure_image(manifest["image"])
   except LocalError as error:
     record_error(rid, error.short)
     write_status(catalog, profile)
     raise
+  if stop_requested(rid, started * 1000):
+    write_status(catalog, profile)
+    say(f"{rid} was stopped before it finished loading")
+    return 1
   before_peer = peer_free_gib(manifest)
   systemctl("reset-failed", unit_name(rid))
   result = systemctl("start", unit_name(rid))
   remember_last(manifest)
-  if result.returncode != 0 and stop_requested(rid, int(started * 1000)):
+  if result.returncode != 0 and stop_requested(rid, started * 1000):
     write_status(catalog, profile)
     say(f"{rid} was stopped before it finished loading")
     return 1
   if result.returncode != 0:
-    record_error(rid, "Didn't start: omarchy agent local status shows why")
+    record_error(rid, "Didn't start: omarchy models status shows why")
   else:
     # Timed from the same moment the panel's bar starts from, the click.
     write_atomic(load_seconds_path(rid), f"{time.time() - started:.1f}\n")
@@ -4153,8 +5817,20 @@ def _start(args, catalog, profile):
   return 0
 
 
+def _remove_pull_tmp(setting_up):
+  pull_tmp = (setting_up or {}).get("pull_tmp")
+  if not isinstance(pull_tmp, str) or not re.fullmatch(r"podman-pull-[^/]+", pull_tmp):
+    return 0
+  path = os.path.join(data_dir(), "staging", pull_tmp)
+  if not os.path.isdir(path):
+    return 0
+  freed = sum(os.path.getsize(os.path.join(r, n)) for r, _, ns in os.walk(path) for n in ns if os.path.isfile(os.path.join(r, n)))
+  shutil.rmtree(path, ignore_errors=True)
+  return freed
+
+
 def cmd_remove(argv):
-  parser = argparse.ArgumentParser(prog="omarchy agent local remove")
+  parser = argparse.ArgumentParser(prog="omarchy models remove")
   parser.add_argument("recipe")
   parser.add_argument("--local-only", action="store_true", help="for a model across two machines: remove it here even if the other can't be reached")
   args = parser.parse_args(argv)
@@ -4187,6 +5863,7 @@ def cmd_remove(argv):
           if os.path.exists(path):
             freed += os.path.getsize(path)
             os.unlink(path)
+      freed += _remove_pull_tmp(setting_up)
       write_status(catalog, profile)
       refresh_list_cache(catalog, profile)
       say(f"Cancelled the setup of {rid}" + (f", freeing {gib(freed):.1f} GiB" if freed else ""))
@@ -4208,6 +5885,9 @@ def cmd_remove(argv):
       if manifest:
         pair_remove(manifest, args.local_only)
       result = _remove_files(rid)
+      # An update cancelled above leaves its progress and pull staging behind.
+      _remove_pull_tmp(load_installing(rid) or setting_up)
+      clear_installing(rid)
       if size_gib > 1:
         write_atomic(os.path.join(state_dir(), "removal_rate"), f"{(time.time() - deleting) / size_gib:.4f}\n")
       # Only once everything else is gone: an interrupted removal leaves a
@@ -4288,24 +5968,31 @@ def installing_models():
   return [name[:-5] for name in names if name.endswith(".json") and ID_RE.match(name[:-5])]
 
 
+_INSTALLING_LOCK = threading.Lock()
+
+
 def begin_installing(rid, recipe, load_seconds=None):
   """`load_seconds` is how long the catalog measured its start: the panel gives the
   download and the load that follows their shares of one bar from it."""
-  record = {"name": recipe.get("name", rid), "kind": recipe_kind(recipe), "vendor": recipe.get("vendor", ""), "phase": "waiting",
-            "done_bytes": 0, "total_bytes": 0, "rate_bytes_s": 0, "since_ms": int(time.time() * 1000), "error": "",
-            "expected_load_seconds": load_seconds}
-  write_atomic(installing_path(rid), json.dumps(record) + "\n")
-  publish_installing(rid, record)
+  kind = recipe_kind(recipe)
+  record = {"name": recipe.get("name", rid), "kind": kind, "vendor": recipe.get("vendor", ""),
+            **({"vocals": bool(recipe.get("vocals", True))} if kind == "music" else {}),
+            "phase": "waiting", "done_bytes": 0, "total_bytes": 0, "rate_bytes_s": 0,
+            "since_ms": int(time.time() * 1000), "error": "", "expected_load_seconds": load_seconds}
+  with _INSTALLING_LOCK:
+    write_atomic(installing_path(rid), json.dumps(record) + "\n")
+    publish_installing(rid, record)
   return record
 
 
 def update_installing(rid, **fields):
-  record = load_installing(rid)
-  if record is None:
-    return
-  record.update(fields)
-  write_atomic(installing_path(rid), json.dumps(record) + "\n")
-  publish_installing(rid, record)
+  with _INSTALLING_LOCK:
+    record = load_installing(rid)
+    if record is None:
+      return
+    record.update(fields)
+    write_atomic(installing_path(rid), json.dumps(record) + "\n")
+    publish_installing(rid, record)
 
 
 def owns_installing(rid):
@@ -4324,8 +6011,9 @@ def fail_installing(rid, reason):
 
 
 def clear_installing(rid):
-  if os.path.exists(installing_path(rid)):
-    os.unlink(installing_path(rid))
+  with _INSTALLING_LOCK:
+    if os.path.exists(installing_path(rid)):
+      os.unlink(installing_path(rid))
 
 
 def install_row(rid, record):
@@ -4337,6 +6025,7 @@ def install_row(rid, record):
     "fit_reason": "",
     "recipe": rid,
     "kind": record.get("kind", "text"),
+    **({"vocals": bool(record.get("vocals", True))} if record.get("kind") == "music" else {}),
     "name": record.get("name", rid),
     "vendor": record.get("vendor", ""),
     "runtime": "",
@@ -4370,10 +6059,12 @@ def publish_installing(rid, record):
       status = None
     if not isinstance(status, dict) or not isinstance(status.get("models"), dict):
       status = {"models": {}, "last": None, "ram_total_gib": round(gib(meminfo().get("MemTotal", 0)), 1), "best": None}
-    # An installed model's own row wins: setting up a recipe again leaves it listed as it is.
-    if status["models"].get(rid, {}).get("unit", "installing") != "installing":
-      return
-    status["models"][rid] = install_row(rid, record)
+    # An installed model keeps its own row: an update's progress rides on it.
+    row = status["models"].get(rid)
+    if row and row.get("unit", "installing") != "installing":
+      row["update_progress"] = install_row(rid, record)["install"]
+    else:
+      status["models"][rid] = install_row(rid, record)
     write_atomic(path, json.dumps(status, indent=2) + "\n")
 
 
@@ -4430,18 +6121,22 @@ def _remove_files(rid, setup_image=None):
 
 
 def cmd_profile(argv):
-  argparse.ArgumentParser(prog="omarchy agent local profile").parse_args(argv)
+  argparse.ArgumentParser(prog="omarchy models profile").parse_args(argv)
   profile = machine_profile()
   print(json.dumps(profile, indent=2))
   return 0
 
 
 def cmd_refresh(argv):
-  parser = argparse.ArgumentParser(prog="omarchy agent local refresh")
+  parser = argparse.ArgumentParser(prog="omarchy models refresh")
   parser.add_argument("--quiet", action="store_true")
   args = parser.parse_args(argv)
   catalog = load_catalog()
   profile = machine_profile()
+  # Not while a setup, update or removal holds the lock, which can be for a long download: the
+  # next refresh or start repairs them.
+  with contextlib.suppress(LockBusy):
+    repair_unit_hooks(wait=False)
   link_probe(profile)
   refresh_list_cache(catalog, profile)
   # The updates show first, their download sizes once the registry and Hugging Face have answered.
@@ -4456,7 +6151,7 @@ def cmd_refresh(argv):
 
 
 def cmd_validate(argv):
-  parser = argparse.ArgumentParser(prog="omarchy agent local validate")
+  parser = argparse.ArgumentParser(prog="omarchy models validate")
   parser.add_argument("catalog_dir")
   parser.add_argument("--online", action="store_true", help="also check every Hugging Face file and recipe license")
   args = parser.parse_args(argv)
@@ -4464,9 +6159,21 @@ def cmd_validate(argv):
   errors = catalog.errors()
   if args.online and not errors:
     cache = {}
+    lock = load_weight_lock(args.catalog_dir)
     for rid, recipe in catalog.recipes.items():
       try:
-        build_artifacts(recipe, cache)
+        live_files, _ = build_artifacts(recipe, cache, lock={})
+        if lock:
+          locked_files, _ = build_artifacts(recipe, {}, lock=lock, allow_hf=False)
+          live_by_dest = {f["dest"]: f for f in live_files}
+          locked_by_dest = {f["dest"]: f for f in locked_files}
+          if set(live_by_dest) != set(locked_by_dest):
+            errors.append(f"recipes/{rid}: weights.lock.json file list differs from Hugging Face; run `omarchy-local-ai lock .`")
+          else:
+            for dest, lf in live_by_dest.items():
+              kf = locked_by_dest[dest]
+              if lf["size"] != kf["size"] or (lf.get("sha256") and lf["sha256"] != kf.get("sha256")) or (lf.get("git_oid") and lf["git_oid"] != kf.get("git_oid")) or not kf.get("sha256"):
+                errors.append(f"recipes/{rid}: weights.lock.json stale for {dest}; run `omarchy-local-ai lock .`")
       except LocalError as error:
         errors.append(f"recipes/{rid}: {error}")
       for artifact in recipe["artifacts"]:
@@ -4507,6 +6214,14 @@ LISTING_TIMEOUT = 4
 HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 DNS_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
 SSH_TARGET_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,252}$")
+# The key an Omarchy machine hands over by SSH, as it generates them.
+REMOTE_KEY_RE = re.compile(r"[A-Za-z0-9_-]{16,128}")
+# A gateway issues its own: any bearer token (RFC 6750's b64token, so a JWT
+# too), which can't break the header it's sent in or the file it's kept in.
+GATEWAY_KEY_RE = re.compile(r"[A-Za-z0-9._~+/-]{16,4096}=*")
+# What agents are given for a gateway that needs no key: OpenAI clients
+# want one, and a server that checks none ignores it.
+KEYLESS = "none"
 REMOTE_UNITS = ("installing", "active", "activating", "inactive", "failed", "deactivating", "removing")
 OPERATOR_HINT = "Let this user change Tailscale Serve: sudo tailscale set --operator=$USER"
 
@@ -4612,18 +6327,19 @@ def serve_off(path):
 
 def shared_listing(record, catalog, profile, dns):
   """What other machines on the tailnet see: the shared models and their state."""
-  try:
-    gpu = choose_gpu(profile)
-  except LocalError:
-    gpu = None
   models = []
   for rid in shared_recipes():
     model = record["models"].get(rid)
     if not model:
       continue
-    recipe = catalog.recipes.get(rid) or (load_model(rid) or {}).get("recipe") or {}
-    measured = load_measurement(catalog, recipe, profile, gpu).get("long", {}) if gpu and recipe else {}
     manifest = load_model(rid) or {}
+    recipe = catalog.recipes.get(rid) or manifest.get("recipe") or {}
+    runtime = catalog.runtimes.get(recipe.get("runtime")) or manifest.get("runtime")
+    try:
+      gpu = recipe_gpu(profile, recipe, manifest.get("gpu"), runtime) if recipe else None
+    except LocalError:
+      gpu = None
+    measured = load_measurement(catalog, recipe, profile, gpu).get("long", {}) if gpu and recipe else {}
     models.append({
       "recipe": rid,
       "name": model["name"],
@@ -4632,6 +6348,7 @@ def shared_listing(record, catalog, profile, dns):
       # image model is for Fantasi, never for an agent.
       "kind": model.get("kind", "text"),
       "edit": bool(model.get("edit")),
+      **({"vocals": bool(model["vocals"])} if "vocals" in model else {}),
       # A video model's longest clip on the host.
       **({"max_seconds": model["max_seconds"]} if "max_seconds" in model else {}),
       # Dense or mixture of experts, which a peer's panel shows beside the
@@ -4640,6 +6357,9 @@ def shared_listing(record, catalog, profile, dns):
       "ctx": model["ctx"],
       "max_tokens": max_output_tokens(manifest) if manifest else DEFAULT_MAX_OUTPUT_TOKENS,
       "input": model_inputs(manifest) if manifest else ["text"],
+      # The efforts its chat template takes, as set up rather than as the catalog now says, so a
+      # paired pi never sends one the running server refuses.
+      **({"reasoning_efforts": efforts} if (efforts := (manifest.get("recipe") or recipe).get("reasoning_efforts")) else {}),
       "unit": model["unit"],
       "error": model["error"],
       "fits": model["fits"],
@@ -4704,8 +6424,199 @@ def publish_shares(record, catalog, profile, force=False):
         raise
 
 
+
+def _mirror_get(url, headers=None, timeout=30, max_bytes=None):
+  req_headers = {"User-Agent": "omarchy-agent-local"}
+  if headers:
+    req_headers.update(headers)
+  try:
+    with urllib.request.urlopen(urllib.request.Request(url, headers=req_headers), timeout=timeout) as r:
+      data = r.read(max_bytes) if max_bytes is not None else r.read()
+      return r.status, {k.lower(): v for k, v in r.headers.items()}, data
+  except urllib.error.HTTPError as e:
+    body = e.read(512)
+    hdrs = {k.lower(): v for k, v in e.headers.items()}
+    e.close()
+    return e.code, hdrs, body
+  except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
+    raise LocalError(f"Can't reach {url}: {e}") from None
+
+
+def cmd_lock(argv):
+  parser = argparse.ArgumentParser(prog="omarchy-local-ai lock")
+  parser.add_argument("directory", nargs="?", default=os.path.dirname(os.path.abspath(__file__)), help="catalog directory")
+  args = parser.parse_args(argv)
+  catalog = load_catalog_dir(args.directory)
+  errors = catalog.errors()
+  if errors:
+    raise LocalError("Catalog failed validation:\n  " + "\n  ".join(errors))
+  cache = {}
+  repos = {}
+  non_lfs = []
+  for recipe in catalog.recipes.values():
+    files, _ = build_artifacts(recipe, cache, lock={})
+    for rec in files:
+      rkey = f"{rec['repo']}@{rec['revision']}"
+      entry_map = repos.setdefault(rkey, {})
+      if rec["path"] in entry_map:
+        continue
+      item = {"path": rec["path"], "size": rec["size"]}
+      if rec.get("sha256"):
+        item["sha256"] = rec["sha256"]
+      else:
+        item["git_oid"] = rec["git_oid"]
+        non_lfs.append((rec, item))
+      entry_map[rec["path"]] = item
+
+  def hash_small(pair):
+    rec, item = pair
+    url = f"https://huggingface.co/{rec['repo']}/resolve/{rec['revision']}/{urllib.request.quote(rec['path'])}"
+    try:
+      with _SAFE_OPENER.open(urllib.request.Request(url, headers=_hf_headers(url)), timeout=120) as response:
+        data = response.read()
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
+      raise LocalError(f"Can't fetch {url}: {error}")
+    if len(data) != rec["size"]:
+      raise LocalError(f"Size mismatch for {url}: expected {rec['size']}, got {len(data)}")
+    g = hashlib.sha1()
+    g.update(f"blob {len(data)}\0".encode())
+    g.update(data)
+    if g.hexdigest() != rec["git_oid"]:
+      raise LocalError(f"git_oid mismatch for {url}: expected {rec['git_oid']}, got {g.hexdigest()}")
+    item["sha256"] = hashlib.sha256(data).hexdigest()
+
+  if non_lfs:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(non_lfs))) as ex:
+      for fut in [ex.submit(hash_small, pair) for pair in non_lfs]:
+        fut.result()
+
+  out = {
+    "schema": WEIGHT_LOCK_SCHEMA,
+    "repos": {k: [v[p] for p in sorted(v)] for k, v in sorted(repos.items())},
+  }
+  out_path = os.path.join(args.directory, WEIGHT_LOCK_RELPATH)
+  write_atomic(out_path, json.dumps(out, indent=2, sort_keys=True) + "\n")
+  total_files = sum(len(v) for v in out["repos"].values())
+  say(f"Wrote {out_path}: {len(out['repos'])} repo revisions, {total_files} files ({len(non_lfs)} non-LFS hashed)")
+  return 0
+
+
+def cmd_mirror_check(argv):
+  parser = argparse.ArgumentParser(prog="omarchy-local-ai mirror-check")
+  parser.add_argument("directory", nargs="?", default=os.path.dirname(os.path.abspath(__file__)), help="catalog directory")
+  parser.add_argument("--host", action="append", dest="hosts", help="image mirror base URL to verify (repeatable)")
+  parser.add_argument("--weights-host", default=WEIGHT_MIRROR_CN, help="China weight mirror base URL to verify")
+  parser.add_argument("--images-only", action="store_true", help="skip weight lockfile verification")
+  parser.add_argument("--weights-only", action="store_true", help="skip container image verification")
+  args = parser.parse_args(argv)
+  hosts = args.hosts or ["https://registry.omarchy.org", WEIGHT_MIRROR_CN]
+  if not args.weights_only:
+    rt_dir = os.path.join(args.directory, "runtimes")
+    if not os.path.isdir(rt_dir):
+      raise LocalError(f"No runtimes directory at {rt_dir}")
+    refs = []
+    seen = set()
+    for fname in sorted(os.listdir(rt_dir)):
+      if not fname.endswith(".toml"):
+        continue
+      with open(os.path.join(rt_dir, fname), "rb") as handle:
+        rt = tomllib.load(handle)
+      image = rt.get("image", "")
+      if not image.startswith(IMAGE_MIRROR_PREFIX) or "@" not in image:
+        continue
+      name, _, digest = image.rpartition("@")
+      _, _, repo = name.partition("/")
+      if (repo, digest) not in seen:
+        seen.add((repo, digest))
+        refs.append((repo, digest))
+    for host in hosts:
+      base = host.rstrip("/")
+      st, _, _ = _mirror_get(f"{base}/v2/", max_bytes=2)
+      if st != 200:
+        raise LocalError(f"{base}/v2/ returned HTTP {st}")
+      checked_blobs = {}
+      for repo, digest in refs:
+        st, hdrs, raw = _mirror_get(f"{base}/v2/{repo}/manifests/{digest}", headers={"Accept": IMAGE_MANIFESTS})
+        if st != 200:
+          raise LocalError(f"{base}/v2/{repo}/manifests/{digest} returned HTTP {st}")
+        ct = hdrs.get("content-type", "").split(";", 1)[0].strip().lower()
+        if ct not in ALLOWED_MANIFEST_TYPES:
+          raise LocalError(f"{base} bad Content-Type {ct!r} for {repo}@{digest}")
+        if "sha256:" + hashlib.sha256(raw).hexdigest() != digest:
+          raise LocalError(f"{base} digest mismatch for {repo}@{digest}")
+        manifest = json.loads(raw)
+        sub_manifests = []
+        if "manifests" in manifest:
+          for desc in manifest["manifests"]:
+            plat = desc.get("platform") or {}
+            ann = desc.get("annotations") or {}
+            if plat.get("os") == "unknown" or ann.get("vnd.docker.reference.type") == "attestation-manifest":
+              continue
+            cd = desc["digest"]
+            cst, chdrs, craw = _mirror_get(f"{base}/v2/{repo}/manifests/{cd}", headers={"Accept": IMAGE_MANIFESTS})
+            cct = chdrs.get("content-type", "").split(";", 1)[0].strip().lower()
+            if cst != 200 or cct not in ALLOWED_MANIFEST_TYPES or "sha256:" + hashlib.sha256(craw).hexdigest() != cd:
+              raise LocalError(f"{base} child manifest check failed for {repo}@{cd}")
+            sub_manifests.append(json.loads(craw))
+        else:
+          sub_manifests.append(manifest)
+        for sub in sub_manifests:
+          blobs = []
+          if isinstance(sub.get("config"), dict) and "digest" in sub["config"]:
+            blobs.append((sub["config"]["digest"], int(sub["config"]["size"])))
+          for layer in sub.get("layers", []):
+            blobs.append((layer["digest"], int(layer["size"])))
+          for b_digest, b_size in blobs:
+            checked_blobs.setdefault((repo, b_digest), b_size)
+
+      def check_blob(item):
+        (repo, b_digest), b_size = item
+        bst, bhdrs, bchunk = _mirror_get(f"{base}/v2/{repo}/blobs/{b_digest}", headers={"Range": "bytes=0-0"}, max_bytes=2)
+        cr = bhdrs.get("content-range", "").strip()
+        if bst != 206 or len(bchunk) != 1 or cr != f"bytes 0-0/{b_size}":
+          raise LocalError(f"{base} blob check failed for {repo}@{b_digest}: HTTP {bst} Content-Range={cr!r}")
+
+      with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, max(1, len(checked_blobs)))) as ex:
+        for fut in [ex.submit(check_blob, it) for it in checked_blobs.items()]:
+          fut.result()
+      say(f"Mirror OK: {base} ({len(refs)} manifests, {len(checked_blobs)} blobs)")
+
+  if not args.images_only and (not args.hosts or args.weights_only):
+    lock = load_weight_lock(args.directory)
+    if not lock:
+      if args.weights_only:
+        raise LocalError(f"No weight lockfile at {os.path.join(args.directory, WEIGHT_LOCK_RELPATH)}")
+    else:
+      catalog = load_catalog_dir(args.directory)
+      weights = {}
+      for recipe in catalog.recipes.values():
+        files, _ = build_artifacts(recipe, {}, lock=lock, allow_hf=False)
+        for rec in files:
+          if weight_mirror_excluded(rec.get("license")) or not rec.get("sha256"):
+            continue
+          weights.setdefault(rec["sha256"], (rec["size"], f"{rec['repo']}/{rec['path']}"))
+      wbase = args.weights_host.rstrip("/")
+
+      def check_weight(item):
+        sha, (sz, label) = item
+        if sz == 0:
+          st, _, body = _mirror_get(f"{wbase}/models/sha256/{sha}", max_bytes=2)
+          if st != 200 or len(body) != 0:
+            raise LocalError(f"{wbase} empty weight check failed for {label}: HTTP {st}")
+          return
+        bst, bhdrs, bchunk = _mirror_get(f"{wbase}/models/sha256/{sha}", headers={"Range": "bytes=0-0"}, max_bytes=2)
+        cr = bhdrs.get("content-range", "").strip()
+        if bst != 206 or len(bchunk) != 1 or cr != f"bytes 0-0/{sz}":
+          raise LocalError(f"{wbase} weight check failed for {label} ({sha[:12]}): HTTP {bst} Content-Range={cr!r}")
+
+      with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, max(1, len(weights)))) as ex:
+        for fut in [ex.submit(check_weight, it) for it in weights.items()]:
+          fut.result()
+      say(f"Mirror weights OK: {wbase} ({len(weights)} weights)")
+  return 0
+
 def cmd_share(argv):
-  parser = argparse.ArgumentParser(prog="omarchy agent local share", description="Share a model with the other machines on your tailnet")
+  parser = argparse.ArgumentParser(prog="omarchy models share", description="Share a model with the other machines on your tailnet")
   parser.add_argument("recipe", nargs="?")
   parser.add_argument("--off", action="store_true", help="stop sharing it")
   parser.add_argument("--export", action="store_true", help=argparse.SUPPRESS)
@@ -4722,7 +6633,7 @@ def cmd_share(argv):
   if not args.recipe:
     shares = shared_recipes()
     if not shares:
-      say("Nothing is shared. Share a model with: omarchy agent local share <recipe>")
+      say("Nothing is shared. Share a model with: omarchy models share <recipe>")
     for rid in shares:
       say(f"{rid}: https://{self_dns()}{SHARE_ROOT}/{rid}/v1")
     return 0
@@ -4731,7 +6642,7 @@ def cmd_share(argv):
     raise LocalError("Not a recipe id")
   if not args.off:
     if not load_model(rid):
-      raise LocalError(f"{rid} isn't set up. Run: omarchy agent local use {rid}")
+      raise LocalError(f"{rid} isn't set up. Run: omarchy models use {rid}")
     self_dns()
   with share_lock():
     shares = set(shared_recipes())
@@ -4783,7 +6694,7 @@ def ensure_share_proxy():
     "Description=Omarchy local AI: count who uses the shared models",
     "",
     "[Service]",
-    "ExecStart=/usr/bin/env omarchy-agent-local share-proxy",
+    f"ExecStart={_quote(ENGINE)} share-proxy",
     "Restart=on-failure",
     "",
   ])
@@ -4858,11 +6769,17 @@ def proxy_client(headers, address):
     return address
 
 
-def make_share_proxy(tracker, ports=None, shares=None):
+def make_share_proxy(tracker, ports=None, shares=None, key=None):
+  import hmac
   import http.client
   import http.server
   ports = ports or load_ports
   shares = shares or shared_recipes
+
+  def read_key():
+    with open(key_path()) as handle:
+      return handle.read().strip()
+  key = key or read_key
 
   class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -4904,6 +6821,12 @@ def make_share_proxy(tracker, ports=None, shares=None):
 
       return Remaining(), False
 
+    def _keyed(self):
+      try:
+        return hmac.compare_digest(str(self.headers.get("Authorization") or "").encode(), f"Bearer {key()}".encode())
+      except OSError:
+        return False
+
     def _refuse(self, status):
       # The body is left unread, so the connection can't be reused for another request.
       self.close_connection = True
@@ -4917,43 +6840,49 @@ def make_share_proxy(tracker, ports=None, shares=None):
       port = ports().get(rid)
       if not ID_RE.match(rid) or rid not in shares() or not port:
         return self._refuse(404)
-      body, chunked = self._body()
-      headers = {name: value for name, value in self.headers.items() if name.lower() not in HOP_HEADERS and name.lower() != "host"}
-      upstream = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
-      try:
-        upstream.request(self.command, "/" + rest, body=body, headers=headers, encode_chunked=chunked)
-        answer = upstream.getresponse()
-      except OSError:
-        upstream.close()
-        return self._refuse(502)
-      # Only a request the model accepted counts: a wrong key or a bad path doesn't.
-      if answer.status < 400:
-        tracker.saw(rid, proxy_client(self.headers, self.client_address[0]))
-      try:
-        self.send_response(answer.status, answer.reason)
-        for name, value in answer.getheaders():
-          if name.lower() not in HOP_HEADERS and name.lower() != "content-length":
-            self.send_header(name, value)
-        length = answer.getheader("Content-Length")
-        if self.command == "HEAD":
-          self.send_header("Content-Length", length or "0")
-          self.end_headers()
-        elif length is not None:
-          self.send_header("Content-Length", length)
-          self.end_headers()
-          while chunk := answer.read1(65536):
-            self.wfile.write(chunk)
-        else:
-          # A streamed reply (server-sent events) goes out chunk by chunk as it arrives.
-          self.send_header("Transfer-Encoding", "chunked")
-          self.end_headers()
-          while chunk := answer.read1(65536):
-            self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
-            self.wfile.flush()
-          self.wfile.write(b"0\r\n\r\n")
-        self.wfile.flush()
-      finally:
-        upstream.close()
+      with contextlib.ExitStack() as held:
+        # A caller with the key holds the model from before its request reaches it until the
+        # answer is through, so stop --unless-used leaves a model at work alone. One without it
+        # holds nothing: the model refuses it, and stalling can't keep a model running.
+        if self._keyed():
+          held.enter_context(holding([rid]))
+        body, chunked = self._body()
+        headers = {name: value for name, value in self.headers.items() if name.lower() not in HOP_HEADERS and name.lower() != "host"}
+        upstream = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
+        try:
+          upstream.request(self.command, "/" + rest, body=body, headers=headers, encode_chunked=chunked)
+          answer = upstream.getresponse()
+        except OSError:
+          upstream.close()
+          return self._refuse(502)
+        # Only a request the model accepted counts: a wrong key or a bad path doesn't.
+        if answer.status < 400:
+          tracker.saw(rid, proxy_client(self.headers, self.client_address[0]))
+        try:
+          self.send_response(answer.status, answer.reason)
+          for name, value in answer.getheaders():
+            if name.lower() not in HOP_HEADERS and name.lower() != "content-length":
+              self.send_header(name, value)
+          length = answer.getheader("Content-Length")
+          if self.command == "HEAD":
+            self.send_header("Content-Length", length or "0")
+            self.end_headers()
+          elif length is not None:
+            self.send_header("Content-Length", length)
+            self.end_headers()
+            while chunk := answer.read1(65536):
+              self.wfile.write(chunk)
+          else:
+            # A streamed reply (server-sent events) goes out chunk by chunk as it arrives.
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            while chunk := answer.read1(65536):
+              self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+              self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+          self.wfile.flush()
+        finally:
+          upstream.close()
 
     do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = _forward
 
@@ -4962,7 +6891,7 @@ def make_share_proxy(tracker, ports=None, shares=None):
 
 def cmd_share_proxy(argv):
   import http.server
-  argparse.ArgumentParser(prog="omarchy agent local share-proxy").parse_args(argv)
+  argparse.ArgumentParser(prog="omarchy models share-proxy").parse_args(argv)
   tracker = ClientTracker(clients_path())
   tracker.expire()
   server = http.server.ThreadingHTTPServer(("127.0.0.1", SHARE_PROXY_PORT), make_share_proxy(tracker))
@@ -5092,17 +7021,20 @@ def clean_listing(listing, dns):
     inputs = [value for value in model.get("input") or ["text"] if value in INPUTS] if isinstance(model.get("input"), list) else ["text"]
     ctx = _number(model.get("ctx"))
     tokens = _number(model.get("max_tokens"))
+    efforts = list(dict.fromkeys(value for value in model.get("reasoning_efforts") if value in REASONING_EFFORTS)) if isinstance(model.get("reasoning_efforts"), list) else []
     models.append({
       "recipe": model["recipe"],
       "name": _clean(model.get("name") or model["recipe"]),
       "vendor": model.get("vendor") if ID_RE.match(str(model.get("vendor", ""))) else "",
       "kind": model.get("kind") if model.get("kind") in KINDS else "text",
       "edit": model.get("edit") is True,
+      **({"vocals": model["vocals"] is not False} if model.get("kind") == "music" and "vocals" in model else {}),
       **({"max_seconds": int(model["max_seconds"])} if isinstance(model.get("max_seconds"), int) and not isinstance(model.get("max_seconds"), bool) and 0 <= model["max_seconds"] <= 600 else {}),
       "architecture": model.get("architecture") if model.get("architecture") in ARCHITECTURES else "",
       "ctx": int(ctx) if ctx and ctx > 0 else 0,
       "max_tokens": int(min(tokens, ctx or tokens)) if tokens and tokens > 0 else DEFAULT_MAX_OUTPUT_TOKENS,
       "input": inputs or ["text"],
+      **({"reasoning_efforts": efforts} if efforts else {}),
       "unit": model.get("unit") if model.get("unit") in REMOTE_UNITS else "inactive",
       "error": _clean(model.get("error"), 300),
       "fits": model.get("fits") is not False,
@@ -5116,22 +7048,33 @@ def clean_listing(listing, dns):
   return {"ram_total_gib": _number(listing.get("ram_total_gib")), "models": models}
 
 
-def fetch_listing(dns):
+def fetch_listing(dns, key=None, gateway=False):
   """(state, listing, error): online with its models, not_sharing, or unreachable.
   A peer's answer is untrusted: whatever it makes fetching, parsing or cleaning raise (a
   malformed response, nesting deep enough to recurse out) leaves that one peer
-  unreachable, never the whole survey."""
+  unreachable, never the whole survey. A gateway's listing is asked for with
+  its key (listing_key), if it has one: it lists what that key may use."""
   try:
-    status, body = http_status(f"https://{dns}{LISTING_ROUTE}", timeout=LISTING_TIMEOUT)
+    status, body = http_status(f"https://{dns}{LISTING_ROUTE}", key=key, timeout=LISTING_TIMEOUT)
     # Tailscale stops listening on 443 once a host's last serve route goes, so
-    # an online host refusing the connection simply shares nothing.
-    if status == 404 or (status == 0 and b"Connection refused" in body):
+    # an online host refusing the connection simply shares nothing. A gateway
+    # serves its listing on its own: refusing it is it being down, which
+    # keeps its models' lines.
+    if not gateway and (status == 404 or (status == 0 and b"Connection refused" in body)):
       return "not_sharing", None, ""
     if status != 200:
       return "unreachable", None, f"HTTP {status}" if status else body.decode(errors="replace")[:200]
     return "online", clean_listing(json.loads(body), dns), ""
   except Exception as error:
     return "unreachable", None, str(error)[:200]
+
+
+def listing_key(remote):
+  """The key a paired host's listing is asked for with: a gateway's own, and
+  none for an Omarchy machine, whose listing is the same for every peer."""
+  if not (remote or {}).get("gateway") or remote.get("keyless"):
+    return None
+  return _read(remote_key_path(remote["host"])) or None
 
 
 def remote_record(host, dns, model, paired, ram_total_gib, last_seen_ms):
@@ -5164,13 +7107,18 @@ def survey_network(previous, now=None):
     if dns and dns != me and node.get("OS") == "linux":
       peers[dns.split(".")[0]] = (dns, node.get("Online") is True)
   for host, remote in remotes.items():
-    peers.setdefault(host, (remote["dns"], False))
+    # A gateway is reached at its own address, tailnet or not: only its
+    # answer says whether it's up.
+    if remote.get("gateway"):
+      peers[host] = (remote["dns"], True)
+    else:
+      peers.setdefault(host, (remote["dns"], False))
   for host, before in (previous.get("hosts") or {}).items():
     if isinstance(before, dict) and before.get("dns"):
       peers.setdefault(host, (before["dns"], False))
   online = {host: dns for host, (dns, up) in peers.items() if up}
   with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-    answers = dict(zip(online, pool.map(fetch_listing, online.values())))
+    answers = dict(zip(online, pool.map(lambda host: fetch_listing(online[host], listing_key(remotes.get(host)), gateway=bool((remotes.get(host) or {}).get("gateway"))), online)))
   for host, (dns, up) in sorted(peers.items()):
     paired = host in remotes
     before = previous.get("hosts", {}).get(host) or {}
@@ -5240,8 +7188,8 @@ def resolve_remote(mid, running_only=True):
   host, rid = split_remote_id(mid)
   remote = load_remotes().get(host)
   if not connected(remote, rid):
-    raise LocalError(f"{host}/{rid} isn't paired. Run: omarchy agent local pair {host} {rid}")
-  state, listing, error = fetch_listing(remote["dns"])
+    raise LocalError(f"{host}/{rid} isn't paired. Run: omarchy models pair {host} {rid}")
+  state, listing, error = fetch_listing(remote["dns"], listing_key(remote), gateway=bool(remote.get("gateway")))
   if state != "online":
     raise LocalError(f"{host} doesn't share models right now" if state == "not_sharing" else f"{host} isn't reachable{': ' + error if error else ''}")
   for model in listing["models"]:
@@ -5270,19 +7218,22 @@ def ssh_command(remote, *argv, interactive=False):
   # A host met for the first time is trusted on sight, as the tailnet vouches
   # for who it is; one whose key has changed since is still refused.
   options = ["-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new"] + ([] if interactive else ["-o", "BatchMode=yes"])
-  return ["ssh", *options, "--", target, shlex.join(["omarchy-agent-local", *argv])]
+  # The engine's own command, in /usr/bin wherever it's installed: a command over SSH gets no login PATH.
+  return ["ssh", *options, "--", target, shlex.join(["omarchy-local-ai", *argv])]
 
 
 def cmd_pair(argv):
-  parser = argparse.ArgumentParser(prog="omarchy agent local pair", description="Use the models another machine on your tailnet shares")
-  parser.add_argument("host", help="its tailnet name, or an SSH host that reaches it")
+  parser = argparse.ArgumentParser(prog="omarchy models pair", description="Use the models another machine on your tailnet shares, or a gateway serves")
+  parser.add_argument("host", help="its tailnet name, an SSH host that reaches it, or https:// and a gateway's name")
   parser.add_argument("recipe", nargs="?", help="connect just this model; without one, every model it shares")
   args = parser.parse_args(argv)
   target = args.host
-  if not SSH_TARGET_RE.match(target):
-    raise LocalError("Not a host name")
   if args.recipe is not None and not ID_RE.match(args.recipe):
     raise LocalError("Not a recipe name")
+  if target.startswith("https://"):
+    return pair_gateway(target, args.recipe)
+  if not SSH_TARGET_RE.match(target):
+    raise LocalError("Not a host name")
   # A host already paired has given its key: connecting another of its models
   # needs no SSH.
   if args.recipe:
@@ -5295,14 +7246,19 @@ def cmd_pair(argv):
       write_network()
       say(f"Paired with {remote['host']}/{args.recipe}")
       return 0
+  # A gateway paired again, by its name, is asked for its key again: there
+  # is no SSH to it.
+  gateway = next((r for r in load_remotes().values() if r.get("gateway") and target in (r["host"], r["dns"])), None)
+  if gateway:
+    return pair_gateway(f"https://{gateway['dns']}")
   say(f"Pairing with {target} over SSH")
   # ssh exits 255 both when nothing answers and when sshd turns down every key
   # offered, so its stderr tells the two apart. On a terminal a key's
-  # passphrase can be asked for there; without one (the agents panel pairs this
+  # passphrase can be asked for there; without one (the local models panel pairs this
   # way) nothing can answer a prompt, so ssh asks none.
   result = subprocess.run(ssh_command({"ssh": target, "dns": ""}, "share", "--export", interactive=sys.stdin.isatty()), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
   sys.stderr.write(result.stderr)
-  # The agents panel shows an error's first line on the model's line, so that
+  # The local models panel shows an error's first line on the model's line, so that
   # line names the machine short and fits there; the next says what to do.
   name = short_host(target)
   if result.returncode == 255 and "Permission denied" in result.stderr:
@@ -5313,15 +7269,17 @@ def cmd_pair(argv):
   if result.returncode == 255:
     raise LocalError(f"Can't reach {name} over SSH\nTurn on SSHD on {target} in Setup > Security")
   if result.returncode != 0:
-    raise LocalError(f"Can't run omarchy-agent-local on {name}")
+    raise LocalError(f"Can't run omarchy-local-ai on {name}")
   try:
     export = json.loads(result.stdout.strip().splitlines()[-1])
     host, dns, key = export["host"], export["dns"], export["key"]
   except (ValueError, KeyError, IndexError, TypeError):
     raise LocalError(f"{name} didn't send its sharing details")
-  if not HOST_RE.match(str(host)) or not DNS_RE.match(str(dns)) or not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", key):
+  if not HOST_RE.match(str(host)) or not DNS_RE.match(str(dns)) or not isinstance(key, str) or not REMOTE_KEY_RE.fullmatch(key):
     raise LocalError(f"{name} sent an invalid host name or key")
   with remotes_lock():
+    if (load_remotes().get(host) or {}).get("gateway"):
+      raise LocalError(f"{host} is already a gateway's name\nForget it first: omarchy models forget {host}")
     write_atomic(remote_key_path(host), key, mode=0o600)
     # The same host reached by another name keeps the models it connects.
     remote = load_remotes().get(host) or {"models": []}
@@ -5337,12 +7295,91 @@ def cmd_pair(argv):
   if shared:
     say(f"Paired with {host}: " + ", ".join(m["recipe"] + ("" if m["offline"] else f" ({m['unit']})") for m in shared))
   else:
-    say(f"Paired with {host}. It shares no models yet; on {host}, run: omarchy agent local share <recipe>")
+    say(f"Paired with {host}. It shares no models yet; on {host}, run: omarchy models share <recipe>")
   return 0
 
 
+def pair_gateway(url, rid=None):
+  """Pair with a gateway: a server that isn't an Omarchy machine but serves
+  the listing and an OpenAI-compatible endpoint per model at its own https
+  address, behind keys it issues or none. Its key is asked for here, never
+  taken on the command line, and checked against its listing before it's
+  stored; no key pairs a gateway that needs none."""
+  parts = urllib.parse.urlsplit(url)
+  dns = (parts.hostname or "").lower()
+  try:
+    port = parts.port
+  except ValueError:
+    port = True
+  try:
+    ipaddress.ip_address(dns)
+    literal = True
+  except ValueError:
+    literal = False
+  if not DNS_RE.match(dns) or literal or port is not None or "@" in parts.netloc or parts.path not in ("", "/") or parts.query or parts.fragment:
+    raise LocalError("A gateway is paired by its name alone, like https://models.example.com")
+  host = dns.split(".")[0]
+  if not HOST_RE.match(host):
+    raise LocalError("Not a host name")
+  status = tailscale_status() or {}
+  machines = {node_dns(node).split(".")[0] for node in [status.get("Self"), *(status.get("Peer") or {}).values()] if node_dns(node)}
+  check_gateway_name(host, dns, machines)
+  try:
+    if sys.stdin.isatty():
+      import getpass
+      key = getpass.getpass(f"Key for {dns} (Enter if it needs none): ").strip()
+    else:
+      # A script hands the key over on standard input, or an empty line.
+      key = sys.stdin.readline().strip()
+  except EOFError:
+    key = ""
+  if key and not GATEWAY_KEY_RE.fullmatch(key):
+    raise LocalError("Not a key: 16 to 4096 letters, digits or -._~+/, no spaces")
+  state, listing, error = fetch_listing(dns, key or None, gateway=True)
+  if state != "online":
+    if error in ("HTTP 401", "HTTP 403") and not key:
+      raise LocalError(f"{host} needs a key\nAsk for one from whoever runs {dns}, then: omarchy models pair https://{dns}")
+    if error in ("HTTP 401", "HTTP 403"):
+      raise LocalError(f"{host} refused the key\nAsk for another key from whoever runs {dns}")
+    raise LocalError(f"Can't reach {host}{': ' + error if error else ''}")
+  with remotes_lock():
+    # Checked again under the lock: another pairing may have taken the name.
+    check_gateway_name(host, dns, machines)
+    remote = load_remotes().get(host) or {"models": []}
+    write_atomic(remote_key_path(host), key or KEYLESS, mode=0o600)
+    remote.update(host=host, dns=dns, gateway=True, paired_ms=int(time.time() * 1000))
+    if key:
+      remote.pop("keyless", None)
+    else:
+      remote["keyless"] = True
+    if rid:
+      set_connected(remote, rid, True)
+    else:
+      remote.pop("models", None)
+      remote.pop("disconnected", None)
+    save_remote(remote)
+  network = write_network()
+  shared = [m for m in network["models"].values() if m["host"] == host and m["paired"]]
+  if shared:
+    say(f"Paired with {host}: " + ", ".join(m["recipe"] + ("" if m["offline"] else f" ({m['unit']})") for m in shared))
+  else:
+    say(f"Paired with {host}. It offers no running models to this key")
+  return 0
+
+
+def check_gateway_name(host, dns, machines):
+  """A gateway goes by its name's first label, which mustn't be a tailnet
+  machine's, an SSH pairing's or another gateway's: their models and keys
+  would be mixed up."""
+  existing = load_remotes().get(host)
+  if host in machines or (existing and not existing.get("gateway")):
+    raise LocalError(f"{host} is already a machine's name on your tailnet")
+  if existing and existing["dns"] != dns:
+    raise LocalError(f"{host} is already the name of the gateway at {existing['dns']}\nForget it first: omarchy models forget {host}")
+
+
 def cmd_forget(argv):
-  parser = argparse.ArgumentParser(prog="omarchy agent local forget", description="Unpair a host, or disconnect one of its models with host/recipe")
+  parser = argparse.ArgumentParser(prog="omarchy models forget", description="Unpair a host, or disconnect one of its models with host/recipe")
   parser.add_argument("host", help="host, or host/recipe for just that model")
   args = parser.parse_args(argv)
   host = args.host
@@ -5353,12 +7390,16 @@ def cmd_forget(argv):
       if not connected(remote, rid):
         say(f"{host}/{rid} isn't paired")
         return 0
-      # The last model disconnected unpairs the host, dropping its key.
+      # The last model disconnected unpairs the host, dropping its key. A
+      # gateway's lines go with it: it can't be paired again over SSH, which
+      # an unpaired line would offer.
+      gone = None
       if set_connected(remote, rid, False):
         save_remote(remote)
       else:
         unpair(host)
-    write_network()
+        gone = host if remote.get("gateway") else None
+    write_network(forget=gone)
     say(f"Disconnected {host}/{rid}")
     return 0
   if not HOST_RE.match(host):
@@ -5371,7 +7412,7 @@ def cmd_forget(argv):
 
 
 def cmd_network(argv):
-  parser = argparse.ArgumentParser(prog="omarchy agent local network", description="List the models shared on your tailnet")
+  parser = argparse.ArgumentParser(prog="omarchy models network", description="List the models shared on your tailnet")
   parser.add_argument("--json", action="store_true")
   parser.add_argument("--write", action="store_true", help=argparse.SUPPRESS)
   args = parser.parse_args(argv)
@@ -5381,14 +7422,14 @@ def cmd_network(argv):
   if args.json:
     print(json.dumps(network, indent=2))
     return 0
-  if not network["tailnet"]:
+  if not network["tailnet"] and not network["models"]:
     say("This machine isn't on a tailnet. Run: tailscale up")
     return 0
   if not network["models"]:
-    say("No machine on your tailnet shares a model. On one that runs a model: omarchy agent local share <recipe>")
+    say("No machine on your tailnet shares a model. On one that runs a model: omarchy models share <recipe>")
   for mid, model in sorted(network["models"].items()):
     state = model["offline"] or {"active": "running", "activating": "loading", "deactivating": "stopping"}.get(model["unit"], model["unit"])
-    pairing = "" if model["paired"] else f" · pair with: omarchy agent local pair {model['host']} {model['recipe']}"
+    pairing = "" if model["paired"] else f" · pair with: omarchy models pair {model['host']} {model['recipe']}"
     say(f"{mid} ({model['name']}): {state} · context {model['ctx']}{pairing}")
   return 0
 
@@ -5423,6 +7464,7 @@ def remote_target(model):
     # A host that doesn't publish its cap yet gets the old default.
     "max_tokens": model.get("max_tokens") or DEFAULT_MAX_OUTPUT_TOKENS,
     "input": model["input"],
+    "reasoning_efforts": model.get("reasoning_efforts"),
     "file": f"{model['host']}--{model['recipe']}",
   }
 
@@ -5441,12 +7483,27 @@ def local_target(manifest):
     "ctx": manifest["variant"]["ctx"],
     "max_tokens": max_output_tokens(manifest),
     "input": model_inputs(manifest),
+    "reasoning_efforts": manifest["recipe"].get("reasoning_efforts"),
     "file": rid,
   }
 
 
+def pi_thinking_levels(efforts):
+  """pi's thinkingLevelMap for a model whose chat template takes only `efforts`: each of pi's
+  levels sends the nearest effort the template takes, the higher of two as near, so none is
+  refused. pi offers xhigh and max only where mapped, so those are mapped only when taken."""
+  rank = {effort: index for index, effort in enumerate(REASONING_EFFORTS)}
+  taken = sorted((effort for effort in efforts if effort in rank), key=rank.get)
+  if not taken:
+    return None
+  levels = {level: min(taken, key=lambda effort: (abs(rank[effort] - rank[level]), -rank[effort]))
+            for level in ("minimal", "low", "medium", "high")}
+  levels.update({level: level for level in ("xhigh", "max") if level in taken})
+  return levels
+
+
 def pi_model(target):
-  return {
+  model = {
     "type": "chat",
     "id": target["model"],
     "name": target["name"],
@@ -5457,6 +7514,10 @@ def pi_model(target):
     "contextWindow": target["ctx"],
     "maxTokens": target["max_tokens"],
   }
+  levels = pi_thinking_levels(target.get("reasoning_efforts") or [])
+  if levels:
+    model["thinkingLevelMap"] = levels
+  return model
 
 
 def pi_provider_source(header, targets):
@@ -5494,8 +7555,10 @@ def remote_targets():
   targets = []
   for model in load_network()["models"].values():
     try:
-      # An image model is for Fantasi, not an agent.
-      if model.get("paired") and model["host"] in remotes and model.get("kind", "text") == "text":
+      # An image model is for Fantasi, not an agent. A line seen at another
+      # address than the host's pairing has now is stale: its key is for the
+      # pairing's address alone.
+      if model.get("paired") and model["host"] in remotes and model.get("dns") == remotes[model["host"]]["dns"] and model.get("kind", "text") == "text":
         targets.append(remote_target(model))
     except (KeyError, TypeError, AttributeError):
       pass
@@ -5525,7 +7588,7 @@ def sync_pi_extension():
       if os.path.exists(path):
         os.unlink(path)
       return
-    source = pi_provider_source("Generated by omarchy-agent-local for every model set up here or paired on the tailnet; rewritten as they change.", targets)
+    source = pi_provider_source("Generated by omarchy-models for every model set up here or paired on the tailnet; rewritten as they change.", targets)
     if _read(path) != source.strip():
       write_atomic(path, source)
 
@@ -5537,7 +7600,7 @@ def pi_overlay(rid=None):
   target = overlay_target(rid)
   siblings = local_targets() if target["provider"] == OVERLAY_PROVIDER else remote_targets()
   targets = [target] + [other for other in siblings if other["provider"] == target["provider"] and other["model"] != target["model"]]
-  source = pi_provider_source("Generated by omarchy-agent-local overlay for `omarchy agent --local`; rewritten on every launch.", targets)
+  source = pi_provider_source("Generated by omarchy-models overlay for `omarchy agent --local`; rewritten on every launch.", targets)
   # One file per model: launches of two models close together must not
   # swap each other's overlay before their agents read it.
   path = os.path.join(config_dir(), "overlays", f"pi-{target['file']}.ts")
@@ -5613,7 +7676,7 @@ OVERLAYS = {"pi": lambda rid: pi_overlay(rid), "opencode": lambda rid: opencode_
 
 
 def cmd_overlay(argv):
-  parser = argparse.ArgumentParser(prog="omarchy agent local overlay")
+  parser = argparse.ArgumentParser(prog="omarchy models overlay")
   parser.add_argument("agent", choices=tuple(OVERLAYS))
   parser.add_argument("recipe", nargs="?", help="the running model, or host/recipe on a paired machine (default: the last one started here)")
   args = parser.parse_args(argv)
@@ -5623,13 +7686,13 @@ def cmd_overlay(argv):
 
 
 def cmd_logs(argv):
-  parser = argparse.ArgumentParser(prog="omarchy agent local logs")
+  parser = argparse.ArgumentParser(prog="omarchy models logs")
   parser.add_argument("recipe", nargs="?", help="the model (default: the last one started)")
   parser.add_argument("-n", "--lines", type=int, default=200)
   args = parser.parse_args(argv)
   rid = args.recipe or last_model_id()
   if not rid or not ID_RE.match(rid):
-    raise LocalError("Name the model: omarchy agent local logs <recipe>")
+    raise LocalError("Name the model: omarchy models logs <recipe>")
   # A first setup or start that failed keeps its reason, and its peer, in its installing record.
   installing = load_installing(rid) or {}
   error = _read(error_path(rid)) or installing.get("error", "")
@@ -5657,7 +7720,7 @@ def cmd_logs(argv):
 def cmd_dismiss(argv):
   """Forget why a model last failed, once its logs have been read: the panel drops the error from
   its line. The journal keeps the log itself."""
-  parser = argparse.ArgumentParser(prog="omarchy agent local dismiss")
+  parser = argparse.ArgumentParser(prog="omarchy models dismiss")
   parser.add_argument("recipe")
   args = parser.parse_args(argv)
   rid = resolve_model(args.recipe)["recipe_id"]
@@ -5675,6 +7738,7 @@ COMMANDS = {
   "status": cmd_status,
   "start": cmd_start,
   "stop": cmd_stop,
+  "hold": cmd_hold,
   "update": cmd_update,
   "remove": cmd_remove,
   "share": cmd_share,
@@ -5685,9 +7749,12 @@ COMMANDS = {
   # Plumbing for the panel, omarchy agent, omarchy update and catalog
   # maintainers; they run but aren't listed.
   "profile": cmd_profile,
+  "memory": cmd_memory,
   "refresh": cmd_refresh,
   "dismiss": cmd_dismiss,
   "validate": cmd_validate,
+  "lock": cmd_lock,
+  "mirror-check": cmd_mirror_check,
   "overlay": cmd_overlay,
   "link": cmd_link,
   "link-worker": cmd_link_worker,
@@ -5700,11 +7767,12 @@ SUMMARIES = {
   "status": "Show the models that are set up, and whether a better one is recommended",
   "start": "Start a model that's set up, the last one started by default",
   "stop": "Stop a model, or every running one",
+  "hold": "Hold models as in use until standard input closes",
   "update": "Update a model that's set up to the catalog's runtime, weights and settings",
   "remove": "Remove a model's weights, manifests and unused image",
   "share": "Share a model with the other machines on your tailnet, or stop with --off",
   "network": "List the models shared on your tailnet, including hosts that are offline",
-  "pair": "Pair with a machine over SSH to use the models it shares",
+  "pair": "Pair with a machine over SSH, or a gateway by its https name, to use the models it shares",
   "forget": "Unpair a machine and drop its models",
   "logs": "Show a model's logs, and its other half's on a paired Spark",
   "link": "Show the Spark cabled to this one; 'link setup <peer>' prepares both",
@@ -5712,9 +7780,9 @@ SUMMARIES = {
 
 
 def usage():
-  lines = ["Usage: omarchy agent local <command> [args]", ""]
+  lines = ["Usage: omarchy models <command> [args]", ""]
   lines += [f"  {name:<10} {summary}" for name, summary in SUMMARIES.items()]
-  lines += ["", "Run omarchy-agent-local <command> --help for its arguments."]
+  lines += ["", "Run omarchy models <command> --help for its arguments."]
   return "\n".join(lines)
 
 

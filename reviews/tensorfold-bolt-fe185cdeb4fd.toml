@@ -1,0 +1,14 @@
+image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-nemotron-bolt@sha256:fe185cdeb4fd0acf3075692620d57637dbeee153defb03dba0d0b1cac34e2cde"
+publisher = "Omacom (published by .github/workflows/images.yml as tensorfold-nemotron-bolt:eea9dc9c-72 from images/tensorfold-nemotron-bolt: omacom/tensorfold-nemotron-bolt at 578415f on TensorFold eea9dc9c)"
+reviewer = "Antigravity for David Heinemeier Hansson"
+date = "2026-12-01"
+version = "TensorFold 1.1.6 (eea9dc9c) with Bolt at 578415f, built with Zig 0.17.0 and CUDA 13.3.1 nvcc, unpacked onto debian:trixie-slim (arm64)"
+source = "open (MIT / Apache-2.0), https://github.com/omacom/tensorfold-nemotron-bolt and https://github.com/ashhart/TensorFold; image recipe images/tensorfold-nemotron-bolt in https://github.com/omacom/omarchy-local-ai"
+license_url = "https://raw.githubusercontent.com/omacom/tensorfold-nemotron-bolt/578415f81ef0b1ac40e51b19449b78c0f64bae35/LICENSE"
+license_sha256 = "6d45bbbae33dfa976372075a870091cfb308f27f60ae200cfbd09b7ffb538e48"
+checked = [
+  "license: omacom/tensorfold-nemotron-bolt is MIT (its LICENSE hashes as above); TensorFold at eea9dc9c is Apache-2.0; xgrammar and dlpack Apache-2.0; libjpeg-turbo BSD-3-Clause/IJG; FFmpeg decoders LGPL-2.1-only; libcublasLt.so.13 (cuBLAS 13.8.0.4) is a redistributable under NVIDIA's CUDA EULA (Attachment A); all texts ship in /opt/tensorfold/share/doc/tensorfold; base is debian:trixie-slim with ca-certificates, curl and libstdc++6",
+  "build: images/tensorfold-nemotron-bolt's Containerfile builds stripped tensorfold-native, libbolt.so, libtfvideo.so and libtfgrammar.so with CUDA 13.3.1 devel and Zig 0.17.0 (-Dcpu=cortex_x925 -Dstrip=true), and unpacks onto debian:trixie-slim with only libcublasLt.so.13.8.0.4, libturbojpeg 3.1.4.1, libstdc++6 and curl (573.1 MB compressed, 8 layers, down from 11,383 MB / 70 layers); built and published by .github/workflows/images.yml (run 46714262026)",
+  "behavior: same TensorFold eea9dc9c and Bolt 578415f engine as cae70d9ade0d; removes unused dev binaries, Python and huggingface_hub; switches runtime health probe to curl; sets TENSORFOLD_NO_UPDATE_CHECK=1, HF_HUB_OFFLINE=1, and CUDA_CACHE_PATH=/tmp/nv under read-only root with tmpfs /tmp",
+  "acceptance (2026-12-01): verified on arm64 N1x under --read-only, --cap-drop=ALL (CapEff 0), no-new-privileges, --network none and CDI GPU: tensorfold-native 1.1.6, curl, libcublasLt.so.13.8.0.4, libbolt.so (linking host libcuda.so.1 via CDI), libtfvideo.so, libtfgrammar.so and libturbojpeg.so.0 all resolve cleanly with zero missing shared libraries",
+]

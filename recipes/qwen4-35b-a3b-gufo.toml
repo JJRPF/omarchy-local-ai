@@ -1,0 +1,55 @@
+name = "Qwen4 35B-A3B"
+runtime = "gufo"
+vendor = "qwen"
+architecture = "moe"
+# Screenshots and photos through its vision projector, which loads on first use.
+input = ["text", "image"]
+# Its chat template refuses any other effort (pi's default is medium) with a 400.
+reasoning_efforts = ["low", "high", "xhigh"]
+
+[[hardware]]
+gpu = "amd-strix-halo"
+measured = "measurements/qwen4-35b-a3b-gufo-strix-halo.toml"
+
+# Unsloth's Dynamic 2.0 UD-Q4_K_XL build of Qwen4-35B-A3B (two shards, including the
+# built-in blk.40 multi-token-prediction head that Gufo converts to Q8_0 at upload)
+# and the BF16 vision projector. Gufo's built-in MTP head outperforms the separate
+# Q8_0 sidecar, so no extra MTP file is needed.
+[[artifacts]]
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+revision = "85a51187d937d87d799be9a10fa30732ee31432c"
+license = "apache-2.0"
+files = [
+  "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+  "mmproj-BF16.gguf",
+]
+model = "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+
+# Full 256K window with two concurrent sessions (--sessions 2) and demand-mapped K/V.
+# Measured on a 192 GB Strix Halo: 41.7 GiB at load in 11 s (123.3 GiB min available
+# during tools/bench with a 31.7K prompt). On 128 GB+ machines Gufo sizes its RAM
+# prompt cache automatically (up to 32 GiB).
+[[variant]]
+ctx = 262144
+peak_ram_gib = 76
+peak_gpu_gib = 50
+
+# On 64 GB machines cap the RAM prompt cache at 4 GiB so repeated prefixes stay warm
+# while leaving room for both 256K sessions and the desktop.
+[[variant]]
+ctx = 262144
+peak_ram_gib = 52
+peak_gpu_gib = 48
+args = ["--cache-ram-bytes", "4294967296"]
+
+# Qwen4's recommended thinking-mode defaults.
+[sampling]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+
+# Built-in MTP drafting uses blk.40 from the target GGUF directly (--speculative mtp)
+# and images load their projector through --mmproj.
+[server]
+args = ["--speculative", "mtp", "--sessions", "2", "--mmproj", "/models/mmproj-BF16.gguf"]

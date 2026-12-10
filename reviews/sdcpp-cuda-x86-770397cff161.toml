@@ -1,0 +1,18 @@
+image = "ghcr.io/omacom/omarchy-local-ai/sdcpp-cuda-x86@sha256:770397cff161a5515d29a8a30d4949450f13d9b5e9cb2b9740c77d317b7982a5"
+publisher = "Omacom (published by .github/workflows/images.yml as sdcpp-cuda-x86:532d2c15-66 from images/sdcpp-cuda-x86: leejet/stable-diffusion.cpp 532d2c15 with two patches open upstream)"
+reviewer = "Antigravity for David Heinemeier Hansson"
+date = "2026-12-01"
+version = "stable-diffusion.cpp 532d2c15c430a785a712b2d94281f04e733008a4 + patches 0001 (API key from SD_API_KEY or --api-key-file) and 0002 (stop on SIGINT/SIGTERM), built with CUDA 13.4.3 for compute 8.6, 8.9 and 12.0"
+source = "open (MIT), https://github.com/leejet/stable-diffusion.cpp; image recipe images/sdcpp-cuda-x86/Containerfile"
+license_url = "https://raw.githubusercontent.com/leejet/stable-diffusion.cpp/532d2c15c430a785a712b2d94281f04e733008a4/LICENSE"
+license_sha256 = "b53fa08f515cb5a6fff7b9fd8fcd0961a4b80df29d74372d25e1f9171aa042ee"
+checked = [
+  "license: stable-diffusion.cpp is MIT (the LICENSE at 532d2c15 hashes as above); ggml is MIT; its built-in third-party code keeps its notices: CUTLASS (BSD-3-Clause), libwebp and libwebm (BSD-3-Clause), utf8proc (MIT), oniguruma (BSD-2-Clause), darts-clone (BSD-2-Clause); the texts ship in /usr/share/licenses/stable-diffusion.cpp",
+  "license: libcudart.so.13, libcublas.so.13 and libcublasLt.so.13 (CUDA 13.4.3) are redistributables under NVIDIA's CUDA EULA, Attachment A, shipped inside this value-added runtime with their package copyright files in /usr/share/licenses/stable-diffusion.cpp/nvidia",
+  "build: images/sdcpp-cuda-x86/Containerfile builds leejet/stable-diffusion.cpp at commit 532d2c15c430a785a712b2d94281f04e733008a4 with its two patches on docker.io/nvidia/cuda@sha256:5626a7d0ecafe3e7c115a452f6b05f20f214f8509346196a7835b205dc5b7fd9 (13.4.3-devel-ubuntu24.04) with CUDA_ARCHITECTURES=86;89;120;120-virtual, SD_CUDA=ON, GGML_NATIVE=OFF and GGML_CUDA_NCCL=OFF; runtime layer is docker.io/library/ubuntu@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8 with libgomp1, curl and ca-certificates; built and published as 532d2c15-66 by .github/workflows/images.yml (run 46469160639, job 142026086530)",
+  "behavior: loads the diffusion model, text encoder, VAE, audio VAE and LoRA from local paths given as arguments; the image carries no model weights, they arrive by the engine's read-only /models mount",
+  "acceptance (2026-12-01): serves FLUX.2 Klein 4B (2.13 s/image, 10.8 GiB peak VRAM), Z-Image Turbo (3.32 s/image, 13.4 GiB peak VRAM) and MiniMax H3 (32.1 s for 56 frames / 21.7 GiB peak VRAM, 72.8 s for 124 frames / 23.1 GiB peak VRAM) on a Razer Blade 18 (RTX 5090 Laptop 24 GB, 128 GB RAM) with a read-only root (touch /ro-test fails with Read-only file system), tmpfs at /tmp, all capabilities dropped (CapEff 0), NoNewPrivs 1, and only the NVIDIA GPU through CDI",
+  "acceptance (2026-12-01): outbound connections from the container fail (curl https://1.1.1.1 fails immediately with exit 7)",
+  "acceptance (2026-12-01): rejects requests without the key or with a wrong key (401) and serves them with it (200) on /sdcpp/v1/models/status",
+  "acceptance (2026-12-01): stops on SIGTERM with exit code 0 (Result=success, ExecMainStatus=0) in 0.94 s after FLUX.2 Klein 4B, cleanly after Z-Image Turbo, and in 2.40 s after MiniMax H3",
+]

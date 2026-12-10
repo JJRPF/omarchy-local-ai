@@ -11,8 +11,7 @@ vendor = "bfl"
 
 [[hardware]]
 gpu = "nvidia-n1x"
-ram_class = 128
-measured = "measurements/flux2-klein-4b-sdcpp-cuda-n1x-128.toml"
+measured = "measurements/flux2-klein-4b-sdcpp-cuda-n1x.toml"
 
 [[artifacts]]
 repo = "leejet/FLUX.2-klein-4B-GGUF"
@@ -35,7 +34,7 @@ license = "apache-2.0"
 files = ["split_files/vae/flux2-vae.safetensors"]
 vae = "split_files/vae/flux2-vae.safetensors"
 
-# Measured: 10.7 GiB of GPU memory at its peak, generating at 1024x1024 in 5.6 s.
+# Measured: 10.7 GiB of GPU memory at its peak, generating at 1024x1024 in 5.4 s.
 [[variant]]
 peak_ram_gib = 12
 peak_gpu_gib = 12

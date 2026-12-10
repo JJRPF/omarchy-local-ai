@@ -1,0 +1,15 @@
+image = "ghcr.io/omacom/omarchy-local-ai/sdcpp-cuda-x86@sha256:58bc4a16ece15372689a97b8d0be9b48e43f4c0a2f120b364bcfbc90572cb6ee"
+publisher = "Omacom (published by .github/workflows/images.yml as sdcpp-cuda-x86:532d2c15-74 from images/sdcpp-cuda-x86: leejet/stable-diffusion.cpp 532d2c15 with API key and SIGTERM patches)"
+reviewer = "Antigravity for David Heinemeier Hansson"
+date = "2026-12-01"
+version = "stable-diffusion.cpp 532d2c15c430a785a712b2d94281f04e733008a4 + patches 0001 (API key from SD_API_KEY or --api-key-file) and 0002 (stop on SIGINT/SIGTERM), built with CUDA 13.4.3 (--compress-mode=size --concat) for compute 8.6, 8.9 and 12.0 (+ 12.0 PTX) onto scratch"
+source = "open (MIT), https://github.com/leejet/stable-diffusion.cpp; image recipe images/sdcpp-cuda-x86/Containerfile"
+license_url = "https://raw.githubusercontent.com/leejet/stable-diffusion.cpp/532d2c15c430a785a712b2d94281f04e733008a4/LICENSE"
+license_sha256 = "b53fa08f515cb5a6fff7b9fd8fcd0961a4b80df29d74372d25e1f9171aa042ee"
+checked = [
+  "license: stable-diffusion.cpp is MIT (the LICENSE at 532d2c15 hashes as above); ggml is MIT; third-party notices ship in /usr/share/licenses/stable-diffusion.cpp",
+  "license: libcudart.so.13, libcublas.so.13 and libcublasLt.so.13 (CUDA 13.4.3) are redistributables under NVIDIA's CUDA EULA, Attachment A, shipped inside this value-added runtime with their package copyright files in /usr/share/licenses/stable-diffusion.cpp/nvidia",
+  "build: images/sdcpp-cuda-x86/Containerfile builds leejet/stable-diffusion.cpp at commit 532d2c15c430a785a712b2d94281f04e733008a4 with patches 0001 and 0002 on docker.io/nvidia/cuda@sha256:5626a7d0ecafe3e7c115a452f6b05f20f214f8509346196a7835b205dc5b7fd9 with CUDA_ARCHITECTURES=86-real;89-real;120 and --compress-mode=size --concat, strips sd-server, and stages only sd-server, cuBLAS/cudart, curl, static busybox and exact shared libs onto scratch (554.4 MB compressed, 5 layers, down from 649.0 MB / 7 layers); built and published as 532d2c15-74 by .github/workflows/images.yml (run 46735962132)",
+  "behavior: loads models from local paths only; carries no weights; requires Authorization: Bearer $SD_API_KEY on all routes; libcuda arrives through CDI",
+  "acceptance (2026-12-01): pulled anonymously from GHCR and verified live on a Razer Blade 18 (RTX 5090 Laptop 24 GB) with Z-Image Turbo under read-only root, tmpfs at /tmp, all capabilities dropped, no-new-privileges and CDI GPU; passes container health probe, rejects requests without the key (401), renders a 512x512 PNG on CUDA, and exits cleanly on SIGTERM",
+]

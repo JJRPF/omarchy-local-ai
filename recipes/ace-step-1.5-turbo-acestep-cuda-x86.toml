@@ -1,0 +1,32 @@
+# ACE Studio and StepFun's ACE-Step 1.5 on acestep.cpp's CUDA build for x86_64 discrete
+# NVIDIA GPUs, with the same weights as the Vulkan and ARM CUDA recipes: its 4B language
+# model writes the song out, the 2B turbo diffusion transformer renders it in 8 steps, with
+# Qwen3 Embedding 0.6B as its text encoder and its own VAE.
+name = "ACE-Step 1.5 Turbo"
+vendor = "ace-step"
+kind = "music"
+vocals = true
+runtime = "acestep-cuda-x86"
+# What a setup downloads: the files the artifacts below pin, not the runtime image.
+download_gib = 7.57
+
+[[hardware]]
+gpu = "nvidia-rtx5090-laptop"
+measured = "measurements/ace-step-1.5-turbo-acestep-cuda-x86-rtx5090-laptop.toml"
+
+[[hardware]]
+gpu = "nvidia-rtx5060-ti"
+measured = "measurements/ace-step-1.5-turbo-acestep-cuda-x86-rtx5060-ti.toml"
+
+[[artifacts]]
+repo = "Serveurperso/ACE-Step-1.5-GGUF"
+revision = "666ac70204440867d8c01ba4b119cc79c95b370a"
+license = "mit"
+files = ["acestep-5Hz-lm-4B-Q8_0.gguf", "acestep-v15-turbo-Q8_0.gguf", "Qwen3-Embedding-0.6B-Q8_0.gguf", "vae-BF16.gguf"]
+dest = "acestep"
+model = "."
+
+# Measured: 6.9 GiB of GPU memory at its peak, making a 180 s song in 15.4 s; none between songs.
+[[variant]]
+peak_ram_gib = 4
+peak_gpu_gib = 8

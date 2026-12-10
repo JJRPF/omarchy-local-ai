@@ -1,0 +1,42 @@
+name = "Inkling 2 Small"
+runtime = "tensorfold-inkling2-small-pair"
+vendor = "thinkingmachines"
+architecture = "moe"
+# Screenshots and photos through the checkpoint's vision tower on rank 0.
+input = ["text", "image"]
+
+# Two Sparks cabled through their ConnectX-7 ports: this one serves rank 0 and the API, the other rank 1. Memory
+# figures are per Spark.
+[[hardware]]
+gpu = "nvidia-gb10-pair"
+measured = "measurements/inkling-2-small-tensorfold-pair-gb10x2.toml"
+
+# MiaAI-Lab's EXL3 2.55 bpw quantization of Thinking Machines' Inkling 2 Small (594B-A17B) for two DGX Sparks,
+# including its DSpark speculative drafter (mtp.safetensors) and vision tower. Each rank reads its half of the
+# routed experts and keeps ~97 GiB of weights with 8-bit dense/head projections.
+[[artifacts]]
+repo = "Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw"
+revision = "d67aa2509538c010f19961d9caffa2a25d532ac5"
+license = "apache-2.0"
+files = ["*.safetensors", "*.json", "*.jinja"]
+dest = "model"
+model = "."
+draft = "."
+
+# Four concurrent streams sharing a 1M-token paged global int4 KV pool (~97 GiB weights + ~5.5 GiB global KV +
+# ~1 GiB DSpark KV per Spark, keeping 6 GiB free).
+[[variant]]
+ctx = 524288
+peak_ram_gib = 104
+peak_gpu_gib = 104
+
+# The checkpoint's generation defaults.
+[sampling]
+temperature = 1.0
+top_p = 1.0
+top_k = 0
+
+# MiaAI-Lab's two-Spark defaults: four streams, 32K default max tokens, H-rotated int4 global KV cache, thinking,
+# and vision up to 50 images per request; the DSpark drafter is passed via [inputs] draft = --drafter.
+[server]
+args = ["--parallel", "4", "--max-tokens", "32768", "--kv-cache", "int4", "--thinking", "--vision", "--vision-max-images", "50"]

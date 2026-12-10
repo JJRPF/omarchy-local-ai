@@ -1,0 +1,61 @@
+name = "Qwen4 35B-A3B"
+runtime = "llamacpp"
+vendor = "qwen"
+architecture = "moe"
+# Screenshots and photos through the checkpoint's vision tower, loaded via --mmproj.
+input = ["text", "image"]
+# Its chat template refuses any other effort (pi's default is medium) with a 400.
+reasoning_efforts = ["low", "high", "xhigh"]
+
+[[hardware]]
+gpu = "intel-arc-b390"
+measured = "measurements/qwen4-35b-a3b-llamacpp-arc-b390.toml"
+
+# Unsloth's Dynamic v3.1 UD-IQ3_S build of Qwen4-35B-A3B (17.03 GiB main weights with embedded
+# Q4_K multi-token-prediction head + 10.73 GiB IQ4_NL Engram n-gram table) and the BF16 vision
+# projector (861 MiB). With --lazy-mode on, the Engram table stays lazily mapped from disk
+# while active experts, attention, vision and embedded MTP run on the GPU — fitting inside a
+# 32 GB Arc B390's ~22.9 GiB GPU budget beside the desktop without needing a separate MTP file.
+[[artifacts]]
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+revision = "85a51187d937d87d799be9a10fa30732ee31432c"
+license = "apache-2.0"
+files = [
+  "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf",
+  "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf",
+  "mmproj-BF16.gguf",
+]
+model = "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf"
+
+# For 64 GB+: full 262K window with q8_0 KV cache (Qwen4's hybrid 3:1 Gated DeltaNet / Sparse
+# Attention keeps the 262K KV cache to ~3.3 GiB).
+[[variant]]
+ctx = 262144
+peak_ram_gib = 26
+peak_gpu_gib = 25
+
+# For 32 GB: measured on a 32 GB XPS 16 (Arc B390) running the Omarchy desktop with a 31.7K-token
+# prompt and a 2048x1536 image (3,108 tokens, 22 s): 21.6 GiB at load in 11 s (1.4 GiB min
+# available during bench) with q8_0 KV cache and embedded MTP at 131K context, within a 32 GB
+# laptop's 22.9 GiB GPU-addressable limit.
+[[variant]]
+ctx = 131072
+peak_ram_gib = 22
+peak_gpu_gib = 22
+
+# Qwen4's recommended thinking-mode defaults.
+[sampling]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+
+# One slot with Flash Attention, lazy-mapped Engram tables (--lazy-mode on), q8_0 KV cache,
+# embedded MTP + ngram-mod speculative decoding capped at 2 draft tokens (--spec-draft-n-max 2
+# leads long 31.7K decode at 32.3 tok/s vs 29.9 at n-max 1 and 29.7 at n-max 3 on Arc B390
+# Vulkan, while ngram-mod accelerates code edits to 146.5 tok/s; --spec-draft-n-ubatch 64 saves
+# ~0.6 GiB of draft context memory), and the BF16 vision projector on GPU.
+[server]
+args = ["--parallel", "1", "--ubatch-size", "1024", "--flash-attn", "on", "--jinja",
+        "--lazy-mode", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
+        "--spec-type", "draft-mtp,ngram-mod", "--spec-draft-n-max", "2", "--spec-draft-n-ubatch", "64",
+        "--mmproj", "/models/mmproj-BF16.gguf", "--mmproj-offload"]

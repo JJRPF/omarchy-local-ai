@@ -1,0 +1,14 @@
+image = "ghcr.io/omacom/omarchy-local-ai/inkling2-exl3@sha256:f4387359addabdce7ce6e1a26656bf1ff244221e33a671d46c5e9b2a932d9692"
+publisher = "Omacom (published by .github/workflows/images.yml as inkling2-exl3:d9e41c98-72 from images/inkling2-exl3: oracle9i88/inkling2-exl3 d9e41c98 on exllamav3 v1.6.6, with Caddy 2.11.9 in front)"
+reviewer = "Antigravity for David Heinemeier Hansson"
+date = "2026-12-01"
+version = "oracle9i88/inkling2-exl3 at d9e41c98186c9ed74ca7659e3246136185bad6b5 (0xSero's Inkling-2 overlay and the two-Spark server), on turboderp-org/exllamav3 v1.6.6 with the engine's upstream-modifications.patch and overlay, its CUDA extension built for compute capability 12.1 on CUDA 13.3.1 devel and unpacked onto ubuntu:24.04 with hash-pinned PyTorch 2.15.0+cu132 (arm64); Caddy 2.11.9 (linux arm64 release, SHA-512 checked)"
+source = "open (MIT), https://github.com/oracle9i88/inkling2-exl3 and https://github.com/turboderp-org/exllamav3; Caddy open (Apache-2.0), https://github.com/caddyserver/caddy; image recipe images/inkling2-exl3 in https://github.com/omacom/omarchy-local-ai"
+license_url = "https://raw.githubusercontent.com/oracle9i88/inkling2-exl3/d9e41c98186c9ed74ca7659e3246136185bad6b5/LICENSE"
+license_sha256 = "9ec1bb491b3c07db5bbc7a55a91c63af9fd7a6956349a932147c464e20f81f3f"
+checked = [
+  "license: inkling2-exl3 is MIT (the LICENSE at d9e41c98 hashes as above); exllamav3 is MIT (v1.6.6); Caddy is Apache-2.0 (v2.11.9), shipped in /usr/share/licenses/caddy; PyTorch and its CUDA 13.2 runtime wheels under BSD-3-Clause and NVIDIA's CUDA/NCCL wheel licenses; base is ubuntu:24.04 with ca-certificates, curl, libstdc++6, libgomp1, rdma-core/ibverbs-providers and python3",
+  "build: images/inkling2-exl3's Containerfile builds exllamav3_ext for TORCH_CUDA_ARCH_LIST=12.1 on CUDA 13.3.1 devel against hash-pinned PyTorch 2.15.0+cu132 (requirements-torch.lock), installs all runtime and server wheels with --no-deps --require-hashes (requirements-deps.lock, requirements-spark.lock, requirements-extra.txt), strips build/test packages and headers, and unpacks onto ubuntu:24.04 with rdma-core and Caddy 2.11.9 (3,428.4 MB compressed, 9 layers, down from 11,703 MB / 76 layers); built and published by .github/workflows/images.yml (run 46714262026)",
+  "behavior: same torchrun + server/i2_server.py behind Caddy on I2_UDS Unix socket as 8a5c08b9d3c2; rank 0 refuses empty I2_API_KEY and enforces Bearer auth on loopback; carries no weights",
+  "acceptance (2026-12-01): verified in CI (run 46714262026) and on arm64 N1x: Caddy auth returns 401 without key / wrong key and 200 with key (including alternate Host header) bound to loopback only; PyTorch 2.15.0+cu132 + exllamav3_ext run CUDA sm_121 matmul cleanly on N1x and all server imports succeed",
+]

@@ -1,12 +1,12 @@
 # DeepSeek-V4.1-Flash across two DGX Sparks: TensorFold's native Zig engine from BertholomusAI's fork (branch
-# deepseek-v41-zig) with MiaAI-Lab's recipe patches and BertholomusAI's kernel kit, built on NVIDIA's PyTorch container
+# deepseek-v41-zig) with MiaAI-Lab's recipe patches and BertholomusAI's kernel kit, unpacked onto debian:trixie-slim
 # by images/tensorfold-dsv41. Rank 0 is tensorfold-native serve, the API, on this machine; rank 1 is
 # tf-dsv41-lanes on the paired machine. They rendezvous over the ConnectX-7 cable (TCP on master_port) and exchange a
 # decode round's activations over RoCE on both rails. Settings are MiaAI-Lab's start.sh defaults but for
 # the engine's reserve.
-image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-dsv41@sha256:5692a64c30086d58e95c4738b2c03a3fa9786a19f7f63905912347029b01b636"
+image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-dsv41@sha256:11e7275eb094d33d62bd3287ac024755b095e7b7f723213103b18b27984d0792"
 tier = "third-party"
-review = "reviews/tensorfold-dsv41-5692a64c3008.toml"
+review = "reviews/tensorfold-dsv41-11e7275eb094.toml"
 port = 8888
 # After every start the pair ran prompts at a quarter of their speed (400-900 tok/s against ~1,950) until
 # it had met most of its experts, which took minutes of real use. One prompt of 20,000 pieces of its own

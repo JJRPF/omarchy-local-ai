@@ -1,14 +1,52 @@
-# Nemotron 3.5 Bolt 74B-A9B on one DGX Spark: TensorFold's native Zig engine with the libbolt family, as
+# Nemotron 3.5 Bolt 74B-A9B on one DGX Spark or N1x: TensorFold's native Zig engine with the libbolt family, as
 # runtimes/tensorfold-bolt.toml runs it, published as ghcr.io/omacom/omarchy-local-ai/tensorfold-nemotron-bolt.
-# The inline Dockerfile of omacom/tensorfold-nemotron-bolt's scripts/prepare.sh (a fork of MiaAI-Lab's
-# Nemotron-3.5-Bolt-TensorFold-DGX-Spark), taking its patches and engine sources from BOLT_REF:
-#   podman build -t tensorfold-nemotron-bolt images/tensorfold-nemotron-bolt     (on an aarch64 machine)
+# Built from omacom/tensorfold-nemotron-bolt (a fork of MiaAI-Lab's Nemotron-3.5-Bolt-TensorFold-DGX-Spark) at
+# BOLT_REF with CUDA 13.3's nvcc and Zig 0.17.0, then unpacked onto debian:trixie-slim: the CUDA kernels are embedded
+# in tensorfold-native and libbolt.so, and libcuda arrives through CDI, so the runtime carries no CUDA toolkit or
+# PyTorch.
+#
+#   podman build --format docker -t tensorfold-nemotron-bolt images/tensorfold-nemotron-bolt   (on an aarch64 machine)
 
 # The Bolt recipe's commit, declared here so the final stage's label sees it too.
 ARG BOLT_REF=578415f81ef0b1ac40e51b19449b78c0f64bae35
-# nvcr.io/nvidia/pytorch:26.07-py3 for arm64
-ARG BASE_IMAGE=nvcr.io/nvidia/pytorch@sha256:7531d90bcbe0e43e1f7363029c7e145ce90eebeb494a7b4695fdba0329d7c3c3
-FROM ${BASE_IMAGE} AS build
+ARG DEBIAN=docker.io/library/debian:trixie-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4
+# nvidia/cuda:13.3.1-devel-ubuntu24.04 for arm64
+ARG CUDA_DEVEL=docker.io/nvidia/cuda@sha256:afc92f9727f96346f2912934f11e5a43aa0581aca4a826bd5c8fd4ab6b152bcc
+
+FROM ${DEBIAN} AS jpeg
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl cmake gcc libc6-dev make && \
+    rm -rf /var/lib/apt/lists/* && \
+    curl -fsSL -o /tmp/jt.tgz https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.4.1/libjpeg-turbo-3.1.4.1.tar.gz && \
+    echo "ecae8008e2cc9ade2f2c1bb9d5e6d4fb73e7c433866a056bd82980741571a022  /tmp/jt.tgz" | sha256sum -c - && \
+    tar -xzf /tmp/jt.tgz -C /tmp && cd /tmp/libjpeg-turbo-3.1.4.1 && \
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENABLE_STATIC=0 -DWITH_TURBOJPEG=1 -DWITH_JAVA=OFF -DCMAKE_INSTALL_PREFIX=/opt/jpeg -DCMAKE_INSTALL_LIBDIR=lib >/dev/null && \
+    cmake --build build --target turbojpeg -j"$(nproc)" >/dev/null && \
+    mkdir -p /opt/jpeg/lib /opt/jpeg/doc && \
+    cp -a build/libturbojpeg.so.0* /opt/jpeg/lib/ && \
+    cp LICENSE.md /opt/jpeg/doc/libjpeg-turbo-LICENSE.md && \
+    cp README.ijg /opt/jpeg/doc/libjpeg-turbo-README.ijg && \
+    rm -rf /tmp/jt.tgz /tmp/libjpeg-turbo-3.1.4.1
+
+FROM ${DEBIAN} AS cublas
+ARG CUBLAS_DEB=libcublas-13-4_13.8.0.4-1_arm64.deb
+ARG CUBLAS_SHA256=f4ae349c93e30bee37e2a667f5c98336ccb3bfae27c90b6a4b1228b5141f44aa
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/* && \
+    curl -fsSLo "/tmp/${CUBLAS_DEB}" "https://developer.download.nvidia.com/compute/cuda/repos/debian13/sbsa/${CUBLAS_DEB}" && \
+    echo "${CUBLAS_SHA256}  /tmp/${CUBLAS_DEB}" | sha256sum -c - && \
+    dpkg-deb -x "/tmp/${CUBLAS_DEB}" /tmp/cublas && \
+    mkdir -p /opt/cuda/lib && \
+    cp -a /tmp/cublas/usr/local/cuda-*/targets/*/lib/libcublasLt.so.13* /opt/cuda/lib/ && \
+    cp /tmp/cublas/usr/share/doc/libcublas-13-4/copyright /opt/cuda/NVIDIA-CUDA-EULA.txt && \
+    rm -rf "/tmp/${CUBLAS_DEB}" /tmp/cublas
+
+FROM ${CUDA_DEVEL} AS build
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl git xz-utils make perl && \
+    rm -rf /var/lib/apt/lists/*
 ARG ZIG_VERSION=0.17.0
 ARG ZIG_SHA256=9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8
 RUN curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-linux-${ZIG_VERSION}.tar.xz" && \
@@ -20,17 +58,8 @@ ARG TF_REF=eea9dc9c9c8b459c0a03de7f6fe0c6f4835d69ab
 RUN git init -q /tensorfold && cd /tensorfold && git remote add origin "${TF_REPO}" && \
     git fetch -q --depth 1 origin "${TF_REF}" && git checkout -q --detach FETCH_HEAD && \
     test "$(git rev-parse HEAD)" = "${TF_REF}"
-# the decoders libtfvideo needs (FFmpeg 9.0.2, upstream's script) and the JPEG library the pictures need (libjpeg-turbo 3.1.4.1)
-RUN cd /tensorfold && tools/zig/build_ffmpeg.sh /opt/ffmpeg >/tmp/ffmpeg.log 2>&1 && \
-    curl -fsSL -o /tmp/jt.tgz https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.4.1/libjpeg-turbo-3.1.4.1.tar.gz && \
-    echo "ecae8008e2cc9ade2f2c1bb9d5e6d4fb73e7c433866a056bd82980741571a022  /tmp/jt.tgz" | sha256sum -c - && \
-    tar -xzf /tmp/jt.tgz -C /tmp && cd /tmp/libjpeg-turbo-3.1.4.1 && \
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENABLE_STATIC=0 -DWITH_TURBOJPEG=1 -DCMAKE_INSTALL_PREFIX=/opt/jpeg >/dev/null && \
-    cmake --build build -j"$(nproc)" >/dev/null && cmake --install build >/dev/null && \
-    mkdir -p /opt/tensorfold/share/doc/tensorfold/LICENSES && \
-    cp LICENSE.md /opt/tensorfold/share/doc/tensorfold/LICENSES/libjpeg-turbo-LICENSE.md && \
-    cp README.ijg /opt/tensorfold/share/doc/tensorfold/LICENSES/libjpeg-turbo-README.ijg && \
-    rm -rf /tmp/jt.tgz /tmp/libjpeg-turbo-3.1.4.1
+# the decoders libtfvideo needs (FFmpeg 9.0.2, upstream's script)
+RUN cd /tensorfold && tools/zig/build_ffmpeg.sh /opt/ffmpeg >/tmp/ffmpeg.log 2>&1
 # structured output (response_format, forced tool_choice) loads libtfgrammar, built from the xgrammar release the pinned tree
 # names (zig/src/platform/grammar_library.zig since TensorFold 1.1.3; zig/build/grammar.zig imports it from there)
 RUN tag="$(sed -n 's/^pub const pinned = "\(.*\)";/\1/p' /tensorfold/zig/src/platform/grammar_library.zig)" && test -n "$tag" && \
@@ -51,12 +80,13 @@ RUN git init -q /bolt && cd /bolt && git remote add origin "${BOLT_REPO}" && \
     cp /opt/bolt-engine/bolt_native.zig /opt/bolt-engine/bolt_api.zig zig/src/families/nemotron/ && rm -rf /bolt
 # The GB10's and N1x's CPU, so the build is the same on any aarch64 machine.
 ARG ZIG_CPU=cortex_x925
-RUN cd /tensorfold && /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Dcpu=${ZIG_CPU} -Dbolt-src=/opt/bolt-engine -Dffmpeg=/opt/ffmpeg \
-      -Dxgrammar=/opt/xgrammar -Doptimize=fast --prefix /opt/tensorfold -j"$(nproc)" install native bolt video grammar && \
-    cp -a /opt/jpeg/lib/libturbojpeg.so.0* /opt/tensorfold/native/lib/ && \
+RUN cd /tensorfold && /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Dcpu=${ZIG_CPU} -Dstrip=true \
+      -Dbolt-src=/opt/bolt-engine -Dffmpeg=/opt/ffmpeg -Dxgrammar=/opt/xgrammar -Doptimize=fast \
+      --prefix /opt/tensorfold -j"$(nproc)" native bolt video grammar && \
+    strip --strip-debug /opt/tensorfold/native/lib/libbolt.so && \
     test -x /opt/tensorfold/native/bin/tensorfold-native && \
     test -f /opt/tensorfold/native/lib/libbolt.so && test -f /opt/tensorfold/native/lib/libtfvideo.so && \
-    test -f /opt/tensorfold/native/lib/libturbojpeg.so.0 && test -f /opt/tensorfold/native/lib/libtfgrammar.so
+    test -f /opt/tensorfold/native/lib/libtfgrammar.so
 RUN mkdir -p /opt/tensorfold/share/doc/tensorfold && cd /tensorfold && \
     for f in LICENSE LICENSE.md LICENSES NOTICE THIRD_PARTY_NOTICES.md; do \
       if [ -e "$f" ]; then cp -a "$f" /opt/tensorfold/share/doc/tensorfold/ || exit 1; fi; done && \
@@ -66,11 +96,28 @@ RUN mkdir -p /opt/tensorfold/share/doc/tensorfold && cd /tensorfold && \
     cp /opt/xgrammar/3rdparty/dlpack/LICENSE /opt/tensorfold/share/doc/tensorfold/LICENSES/dlpack-Apache-2.0.txt && \
     cp /opt/ffmpeg/src/ffmpeg-*/COPYING.LGPLv2.1 /opt/tensorfold/share/doc/tensorfold/LICENSES/ffmpeg-COPYING.LGPLv2.1
 
-FROM ${BASE_IMAGE}
+FROM ${DEBIAN}
+# curl for the health probe, libstdc++6 for libbolt.so.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl libstdc++6 && \
+    rm -rf /var/lib/apt/lists/*
 COPY --from=build /opt/tensorfold /opt/tensorfold
-RUN ln -s /opt/tensorfold/native/bin/tensorfold-native /usr/local/bin/tensorfold-native && \
-    pip install --no-cache-dir "huggingface_hub>=1.0"
+COPY --from=jpeg /opt/jpeg/lib/ /opt/tensorfold/native/lib/
+COPY --from=jpeg /opt/jpeg/doc/ /opt/tensorfold/share/doc/tensorfold/LICENSES/
+COPY --from=cublas /opt/cuda/lib /opt/cuda/lib
+COPY --from=cublas /opt/cuda/NVIDIA-CUDA-EULA.txt /opt/tensorfold/share/doc/tensorfold/LICENSES/NVIDIA-CUDA-EULA-cuBLAS.txt
+RUN ln -s /opt/tensorfold/native/bin/tensorfold-native /usr/local/bin/tensorfold-native
 ARG BOLT_REF
-LABEL tf.gate=bolt tf.bolt=${BOLT_REF}
-ENV HF_HOME=/root/.cache/huggingface CUDA_CACHE_PATH=/cache/nv LD_LIBRARY_PATH=/opt/tensorfold/native/lib
+LABEL tf.gate=bolt tf.bolt=${BOLT_REF} \
+      org.opencontainers.image.source="https://github.com/omacom/omarchy-local-ai" \
+      org.opencontainers.image.licenses="Apache-2.0 AND MIT AND BSD-3-Clause AND IJG AND Zlib AND LGPL-2.1-only AND LicenseRef-NVIDIA-CUDA-EULA" \
+      org.opencontainers.image.description="TensorFold's native server with Bolt for Nemotron 3.5 Bolt on GB10/N1x, for omarchy-local-ai"
+ENV HOME=/tmp \
+    XDG_CACHE_HOME=/tmp/cache \
+    CUDA_CACHE_PATH=/tmp/nv \
+    LD_LIBRARY_PATH=/opt/cuda/lib:/opt/tensorfold/native/lib \
+    TENSORFOLD_NO_UPDATE_CHECK=1 \
+    HF_HUB_OFFLINE=1
 WORKDIR /workspace
+ENTRYPOINT []
+CMD ["tensorfold-native", "--help"]

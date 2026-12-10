@@ -5,14 +5,34 @@
 name = "ACE-Step 1.5 Turbo"
 vendor = "ace-step"
 kind = "music"
+vocals = true
 runtime = "acestep"
 # What a setup downloads: the files the artifacts below pin, not the runtime image.
 download_gib = 7.57
 
 [[hardware]]
 gpu = "amd-strix-halo"
-ram_class = 64
-measured = "measurements/ace-step-1.5-turbo-acestep-strix-halo-64.toml"
+measured = "measurements/ace-step-1.5-turbo-acestep-strix-halo.toml"
+
+[[hardware]]
+gpu = "intel-arc-b390"
+measured = "measurements/ace-step-1.5-turbo-acestep-arc-b390.toml"
+
+[[hardware]]
+gpu = "intel-arc-140v"
+measured = "measurements/ace-step-1.5-turbo-acestep-arc-140v.toml"
+
+[[hardware]]
+gpu = "amd-strix-point"
+measured = "measurements/ace-step-1.5-turbo-acestep-strix-point.toml"
+
+[[hardware]]
+gpu = "amd-gfx1200"
+measured = "measurements/ace-step-1.5-turbo-acestep-rx9060xt.toml"
+
+[[hardware]]
+gpu = "intel-arc-b580"
+measured = "measurements/ace-step-1.5-turbo-acestep-arc-b580.toml"
 
 [[artifacts]]
 repo = "Serveurperso/ACE-Step-1.5-GGUF"
@@ -25,4 +45,10 @@ model = "."
 # Measured: 6.9 GiB of GPU memory at its peak, making a 180 s song in 45 s; none between songs.
 [[variant]]
 peak_ram_gib = 8
+peak_gpu_gib = 8
+
+# On a discrete card the weights sit in its VRAM, not RAM: 6.7 GiB of VRAM at its peak on an RX 9060 XT,
+# making a 180 s song in 30 s (35 s on an Arc B580).
+[[variant]]
+peak_ram_gib = 4
 peak_gpu_gib = 8

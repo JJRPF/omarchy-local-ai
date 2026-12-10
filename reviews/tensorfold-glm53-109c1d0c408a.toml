@@ -1,0 +1,14 @@
+image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-glm53@sha256:109c1d0c408aa5133d451d4d606b4670d446f71ffd814340c7193ebe40308b4e"
+publisher = "Omacom (published by .github/workflows/images.yml as tensorfold-glm53:f350cd3e-72 from images/tensorfold-glm53: upstream TensorFold f350cd3e with MiaAI-Lab's GLM-5.3-Flash-DGX-Sparks-1104 patches at d4226a1b)"
+reviewer = "Antigravity for David Heinemeier Hansson"
+date = "2026-12-01"
+version = "TensorFold f350cd3e (tensorfold-native 1.1.9) with 112 recipe patches at MiaAI-Lab d4226a1b, built with Zig 0.17.0 and CUDA 13.3.1 nvcc, unpacked onto debian:trixie-slim with cuBLASLt 13.8.0.4 and NCCL 2.30.7 (arm64)"
+source = "open (Apache-2.0), https://github.com/ashhart/TensorFold and https://github.com/MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104; image recipe images/tensorfold-glm53 in https://github.com/omacom/omarchy-local-ai"
+license_url = "https://raw.githubusercontent.com/ashhart/TensorFold/f350cd3ea253a042e205746928271f9d8f71a82d/LICENSE"
+license_sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+checked = [
+  "license: TensorFold is Apache-2.0 (its LICENSE at f350cd3e hashes as above); MiaAI-Lab's recipe is Apache-2.0; xgrammar and dlpack Apache-2.0; libjpeg-turbo and libwebp BSD-style/IJG; libcublasLt.so.13 (cuBLAS 13.8.0.4) under NVIDIA's CUDA EULA (Attachment A) and libnccl.so.2 (NCCL 2.30.7) under NVIDIA's NCCL BSD-3-Clause license, all shipped in /opt/tensorfold/LICENSES; base is debian:trixie-slim with ca-certificates, curl, libstdc++6 and rdma-core/ibverbs-providers",
+  "build: images/tensorfold-glm53's Containerfile builds stripped tensorfold-native and libtfgrammar.so (STRIP=true, TOOLS=0) with CUDA 13.3.1 devel and Zig 0.17.0, and unpacks onto debian:trixie-slim with only pinned libcublasLt.so.13.8.0.4, libnccl.so.2.30.7 (>= NCCL_MIN 2.30.0), libturbojpeg 3.1.4.1, libwebpdecoder 1.6.0, rdma-core and curl (790.2 MB compressed, 11 layers, down from 2,156 MB / 18 layers); built and published by .github/workflows/images.yml (run 46714262026)",
+  "behavior: same TensorFold f350cd3e engine, 112 patches, vision chat template and serving environment as 9dc239096374; removes unused CUDA runtime libraries (cuFFT, cuSPARSE, cuSOLVER, cuRAND, NPP) and dev tools",
+  "acceptance (2026-12-01): verified on arm64 N1x under --read-only, --cap-drop=ALL (CapEff 0), no-new-privileges, --network none and CDI GPU: tensorfold-native 1.1.9, curl, libcublasLt.so.13.8.0.4, libnccl.so.2.30.7, libtfgrammar.so and both image codecs resolve cleanly with zero missing shared libraries",
+]

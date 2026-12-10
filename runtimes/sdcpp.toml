@@ -4,9 +4,9 @@
 # It lists itself as sd-cpp-local rather than the recipe, so the engine checks it is ready by its
 # model status (api = "sdcpp") instead of /v1/models. Generation defaults (steps, CFG scale) are
 # the model's, set in each recipe's server args.
-image = "ghcr.io/omacom/omarchy-local-ai/sdcpp@sha256:ce64fc9ea6144680161dd5c6355c2bfb3e33822d829b50b7338ba86cad4063b4"
+image = "ghcr.io/omacom/omarchy-local-ai/sdcpp@sha256:0d99e014ba5eb237bbdd44835e0f518cb5c405ee959b020c70671ea909b7aa24"
 tier = "third-party"
-review = "reviews/sdcpp-ce64fc9ea614.toml"
+review = "reviews/sdcpp-0d99e014ba5e.toml"
 api = "sdcpp"
 port = 1234
 command = ["sd-server", "--listen-ip", "0.0.0.0", "--listen-port", "1234"]

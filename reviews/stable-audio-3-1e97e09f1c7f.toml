@@ -1,0 +1,14 @@
+image = "ghcr.io/omacom/omarchy-local-ai/stable-audio-3@sha256:1e97e09f1c7f9259a9f74512f2cfa8523f3c9f933d407cfb6b58ecfb244d1ba8"
+publisher = "Omacom (published by .github/workflows/images.yml as stable-audio-3:790793b8-74 from images/stable-audio-3: Stability-AI/stable-audio-3 790793b8 + sa3-server)"
+reviewer = "Antigravity for David Heinemeier Hansson"
+date = "2026-12-01"
+version = "stable-audio-3 790793b89ddceea612be9ce42ff6830d18f6fa57 + sa3-server (ai-edge-litert 2.4.0, lame MP3 encoder, ghcr.io/omacom/omarchy-local-ai/stable-audio-3:790793b8-74)"
+source = "open (MIT), https://github.com/Stability-AI/stable-audio-3; image recipe images/stable-audio-3 in https://github.com/omacom/omarchy-local-ai"
+license_url = "https://raw.githubusercontent.com/Stability-AI/stable-audio-3/790793b89ddceea612be9ce42ff6830d18f6fa57/LICENSE"
+license_sha256 = "16bd922f0deee6f11a76f5582258fdc3abdf67c6b8719dbcafbc34dee31979a6"
+checked = [
+  "license: Stability-AI/stable-audio-3 inference code is MIT (the LICENSE at 790793b8 hashes as above) and ships in /usr/share/licenses/stable-audio-3; lame/libmp3lame0 is LGPL-2.0-or-later (Debian package); model weights arrive separately at runtime under the Stability AI Community License",
+  "build: published to GHCR as a multi-arch manifest list (linux/amd64 95.9 MB + linux/arm64 89.9 MB, down from 284.7 MB / 260.8 MB) by .github/workflows/images.yml run 46735962132 (stable-audio-3:790793b8-74) from images/stable-audio-3 on docker.io/library/python@sha256:a83ba18aef0f865b1a4a611c2cf460fe446f2795673bbb9fe43be570439e3b39 with pinned ai-edge-litert==2.4.0, numpy==2.4.6, sentencepiece==0.2.3 (pip, numpy tests/headers and __pycache__ stripped), lame and curl",
+  "behavior: discovers DiT, decoder, text encoder and tokenizer under --models, auto-tunes XNNPACK CPU threads, encodes stereo 44.1 kHz s16le PCM to MP3 via lame, runs each stage sequentially and frees weights and /tmp caches after every stage; carries no weights",
+  "acceptance (2026-12-01): pulled anonymously from GHCR and verified under read-only root, tmpfs at /tmp, all capabilities dropped, no-new-privileges and --network none: sa3-server --help, ai_edge_litert/numpy/sentencepiece imports, and encode_mp3() via lame on synthetic stereo audio all succeed",
+]

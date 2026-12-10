@@ -1,12 +1,12 @@
 # GLM-5.3-Flash across two DGX Sparks: upstream TensorFold (ashhart/TensorFold at f350cd3e, tensorfold-native 1.1.9)
-# with MiaAI-Lab's GLM-5.3-Flash-DGX-Sparks-1104 patches, on NVIDIA's CUDA runtime, built by images/tensorfold-glm53.
+# with MiaAI-Lab's GLM-5.3-Flash-DGX-Sparks-1104 patches, unpacked onto debian:trixie-slim by images/tensorfold-glm53.
 # Both ranks run the same tensorfold-native serve: rank 0 here answers the API, rank 1 on the paired machine; they
 # rendezvous through NCCL_COMM_ID over the ConnectX-7 cable and all-gather over RoCE on both rails. Their startup
 # fingerprints compare the serve arguments, so rank 1 gets exactly rank 0's (no [pair] worker command). Settings are
 # MiaAI-Lab's config.sh defaults.
-image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-glm53@sha256:9dc2390963742a04d43196692ed80529e9ecca919fbc5160fd85f62597845b8b"
+image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-glm53@sha256:109c1d0c408aa5133d451d4d606b4670d446f71ffd814340c7193ebe40308b4e"
 tier = "third-party"
-review = "reviews/tensorfold-glm53-9dc239096374.toml"
+review = "reviews/tensorfold-glm53-109c1d0c408a.toml"
 port = 8888
 command = ["tensorfold-native", "serve", "--no-update-check", "--chat-template", "/opt/omarchy/chat_template.jinja"]
 listen = { host = "--host", port = "--port" }

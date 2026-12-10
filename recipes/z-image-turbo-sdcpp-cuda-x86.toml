@@ -1,0 +1,49 @@
+# Tongyi-MAI's Z-Image Turbo, a diffusion transformer distilled to 8 steps, on
+# stable-diffusion.cpp's CUDA build for x86_64 discrete NVIDIA GPUs. The transformer is
+# Comfy-Org's INT8 file, which the CUDA build runs on its integer kernels.
+name = "Z-Image Turbo"
+kind = "image"
+runtime = "sdcpp-cuda-x86"
+# What a setup downloads: the files the artifacts below pin, not the runtime image.
+download_gib = 10.07
+vendor = "alibaba"
+
+[[hardware]]
+gpu = "nvidia-rtx5090-laptop"
+measured = "measurements/z-image-turbo-sdcpp-cuda-x86-rtx5090-laptop.toml"
+
+[[hardware]]
+gpu = "nvidia-rtx5060-ti"
+measured = "measurements/z-image-turbo-sdcpp-cuda-x86-rtx5060-ti.toml"
+
+# Hugging Face redirects Comfy-Org/z_image_turbo here.
+[[artifacts]]
+repo = "Comfy-Org/Z-Image-Turbo"
+revision = "6fc90a3b1b653e935a0d175e260736de25b84df5"
+license = "apache-2.0"
+files = ["split_files/diffusion_models/z_image_turbo_int8_convrot.safetensors", "split_files/vae/ae.safetensors"]
+model = "split_files/diffusion_models/z_image_turbo_int8_convrot.safetensors"
+vae = "split_files/vae/ae.safetensors"
+
+[[artifacts]]
+repo = "unsloth/Qwen3-4B-Instruct-2507-GGUF"
+revision = "a06e946bb6b655725eafa393f4a9745d460374c9"
+license = "apache-2.0"
+files = ["Qwen3-4B-Instruct-2507-Q8_0.gguf"]
+text_encoder = "Qwen3-4B-Instruct-2507-Q8_0.gguf"
+
+# Measured: 13.4 GiB of GPU memory at its peak, generating at 1024x1024 in 3.3 s.
+[[variant]]
+peak_ram_gib = 4
+peak_gpu_gib = 15
+
+# For a 16 GB card that also drives the desktop, which leaves it less than 15: --offload-to-cpu
+# keeps the weights in RAM and loads each onto the card when it's needed. Measured on an RTX 5060
+# Ti: 7.0 GiB of VRAM and 13.7 GiB of RAM at their peaks, 8.0 s an image.
+[[variant]]
+peak_ram_gib = 14
+peak_gpu_gib = 8
+args = ["--offload-to-cpu"]
+
+[server]
+args = ["--cfg-scale", "1.0", "--steps", "8"]

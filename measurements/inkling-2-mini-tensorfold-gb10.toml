@@ -1,0 +1,53 @@
+recipe = "inkling-2-mini-tensorfold"
+measured_at = "2026-12-02"
+image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-inkling2@sha256:18a1c65938ce2dd7109c49c8cb95f08bb04aa2163e27a8bee898483abb9d14bd"
+ctx = 262144
+load_seconds = 31.0
+fileset = "072a1d2b0ee534cb"
+method = "tools/bench: 2 warmups (a 128-token reply, a ~4K-token prompt from the corpus tail), then a short prompt, a ~32K-token prompt from bench/context.txt and a code-copying edit of bench/edit.py.txt, temperature 0, enable_thinking false, 512 tokens out, streamed"
+
+[machine]
+platform = "aarch64-gb10"
+gpu = "nvidia-gb10"
+ram_class = 128
+system = "NVIDIA NVIDIA_DGX_Spark"
+kernel = "7.3.6-16-omarchy"
+cpu = "Cortex-X925 + Cortex-A725"
+gpu_driver = "620.73.04"
+
+[memory]
+observed_at_load_gib = 67.8
+min_available_during_bench_gib = 45.4
+total_gib = 121.9
+
+[short]
+prompt_tokens = 44
+completion_tokens = 512
+ttft_s = 0.16
+prefill_tok_s = 272.1
+decode_tok_s = 72.4
+total_s = 7.22
+
+[long]
+prompt_tokens = 38585
+completion_tokens = 512
+ttft_s = 6.63
+prefill_tok_s = 5822.0
+decode_tok_s = 60.1
+total_s = 15.13
+
+[edit]
+prompt_tokens = 2889
+completion_tokens = 512
+ttft_s = 0.6
+prefill_tok_s = 4827.4
+decode_tok_s = 85.1
+total_s = 6.6
+
+[[artifacts]]
+repo = "thinkingmachines/Inkling-2-Mini"
+revision = "7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6"
+
+[[artifacts]]
+repo = "incoai/Inkling-2-Mini-DFlash2"
+revision = "4f9088ea66c21f2b99ed657d1941c306b03e84d2"

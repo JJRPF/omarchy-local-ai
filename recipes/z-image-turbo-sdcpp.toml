@@ -9,13 +9,27 @@ download_gib = 10.42
 
 [[hardware]]
 gpu = "amd-strix-halo"
-ram_class = 64
-measured = "measurements/z-image-turbo-sdcpp-strix-halo-64.toml"
+measured = "measurements/z-image-turbo-sdcpp-strix-halo.toml"
 
 [[hardware]]
-gpu = "amd-strix-halo"
-ram_class = 192
-measured = "measurements/z-image-turbo-sdcpp-strix-halo-192.toml"
+gpu = "intel-arc-b390"
+measured = "measurements/z-image-turbo-sdcpp-arc-b390.toml"
+
+[[hardware]]
+gpu = "intel-arc-140v"
+measured = "measurements/z-image-turbo-sdcpp-arc-140v.toml"
+
+[[hardware]]
+gpu = "amd-strix-point"
+measured = "measurements/z-image-turbo-sdcpp-strix-point.toml"
+
+[[hardware]]
+gpu = "amd-gfx1200"
+measured = "measurements/z-image-turbo-sdcpp-rx9060xt.toml"
+
+[[hardware]]
+gpu = "intel-arc-b580"
+measured = "measurements/z-image-turbo-sdcpp-arc-b580.toml"
 
 [[artifacts]]
 repo = "leejet/Z-Image-Turbo-GGUF"
@@ -39,10 +53,18 @@ license = "apache-2.0"
 files = ["split_files/vae/ae.safetensors"]
 vae = "split_files/vae/ae.safetensors"
 
-# Measured: about 13 GiB of GPU memory generating at 1024x1024.
+# Measured: 10.8-14.5 GiB of GPU memory (10.8 on Strix Point, ~13 on Strix Halo, 14.5 on Arc B390) generating at 1024x1024.
 [[variant]]
-peak_ram_gib = 14
-peak_gpu_gib = 14
+peak_ram_gib = 15
+peak_gpu_gib = 15
 
+# On a discrete card the weights sit in its VRAM, not RAM: 10.8 GiB of VRAM at its peak on an RX 9060 XT
+# (21 s an image) and 9.9 GiB on an Arc B580 (27.5 s), so it fits a 12 GB card.
+[[variant]]
+peak_ram_gib = 4
+peak_gpu_gib = 11.5
+
+# The VAE decodes in 512-pixel tiles: on an Arc B390 a whole 1024x1024 image takes 16 s, as its
+# buffer can't be pinned, and tiles 6 s, with no seam to see.
 [server]
-args = ["--cfg-scale", "1.0", "--steps", "8"]
+args = ["--cfg-scale", "1.0", "--steps", "8", "--vae-tiling", "--vae-tile-size", "512"]

@@ -1,0 +1,33 @@
+recipe = "ace-step-1.5-turbo-acestep-cuda-x86"
+measured_at = "2026-12-01"
+image = "ghcr.io/omacom/omarchy-local-ai/acestep-cuda-x86@sha256:62d853edf264495f07155f6bcee8f825450707e42be0e79e1404659edc147fd5"
+load_seconds = 3.0
+fileset = "75ca030f848772d4"
+method = "a 60 s and a 180 s song with given lyrics through /lm then /synth on the engine-run server, the turbo model's own 8 steps, to 128 kbit/s MP3; GPU memory from the driver's count for the server's processes, every half second"
+
+[machine]
+platform = "x86"
+gpu = "nvidia-rtx5090-laptop"
+ram_class = 128
+vram_class = 24
+system = "Razer Blade 18 - RZ09-0582"
+kernel = "7.3.6-5-omarchy"
+cpu = "Intel(R) Core(TM) Ultra 9 290HX Plus"
+gpu_driver = "620.73.04"
+
+[memory]
+observed_at_load_gib = 0.1
+min_available_during_bench_gib = 112.4
+total_gib = 125.2
+peak_gpu_gib = 6.9
+
+# Writing a song out, then rendering it, for each length.
+[music]
+song_60s_written_s = 6.7
+song_60s_rendered_s = 4.6
+song_180s_written_s = 9.7
+song_180s_rendered_s = 5.7
+
+[[artifacts]]
+repo = "Serveurperso/ACE-Step-1.5-GGUF"
+revision = "666ac70204440867d8c01ba4b119cc79c95b370a"

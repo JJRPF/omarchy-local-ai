@@ -1,0 +1,18 @@
+image = "ghcr.io/omacom/omarchy-local-ai/acestep-cuda-x86@sha256:62d853edf264495f07155f6bcee8f825450707e42be0e79e1404659edc147fd5"
+publisher = "Omacom (published by .github/workflows/images.yml as acestep-cuda-x86:973517be-66 from images/acestep-cuda-x86: ServeurpersoCom/acestep.cpp 973517be with two patches)"
+reviewer = "Antigravity for David Heinemeier Hansson"
+date = "2026-12-01"
+version = "acestep.cpp 973517be024ff8b6bbd50e0adc9e308ab2ed71b3 + patches 0001 (API key from ACE_API_KEY or --api-key-file) and 0002 (weights reach the GPU through ordinary memory), built with CUDA 13.4.3 for compute 8.6, 8.9 and 12.0"
+source = "open (MIT), https://github.com/ServeurpersoCom/acestep.cpp; image recipe images/acestep-cuda-x86/Containerfile"
+license_url = "https://raw.githubusercontent.com/ServeurpersoCom/acestep.cpp/973517be024ff8b6bbd50e0adc9e308ab2ed71b3/LICENSE"
+license_sha256 = "43e5610846745c687f675badd848d769c8af0a671604efe45cb1466517fd3ddb"
+checked = [
+  "license: acestep.cpp is MIT (the LICENSE at 973517be hashes as above); its ggml, ServeurpersoCom's fork at ef4555b7, is MIT; its built-in third-party code keeps its notices: cpp-httplib (MIT), yyjson (MIT, in its sources) and minimp3 (CC0, in its header); the texts ship in /usr/share/licenses/acestep.cpp",
+  "license: libcudart.so.13, libcublas.so.13 and libcublasLt.so.13 (CUDA 13.4.3) are redistributables under NVIDIA's CUDA EULA, Attachment A, shipped inside this value-added runtime with their package copyright files in /usr/share/licenses/acestep.cpp/nvidia",
+  "build: images/acestep-cuda-x86/Containerfile builds ServeurpersoCom/acestep.cpp at commit 973517be024ff8b6bbd50e0adc9e308ab2ed71b3 with its two patches on docker.io/nvidia/cuda@sha256:5626a7d0ecafe3e7c115a452f6b05f20f214f8509346196a7835b205dc5b7fd9 (13.4.3-devel-ubuntu24.04) with CUDA_ARCHITECTURES=86;89;120;120-virtual, GGML_CUDA=ON, GGML_NATIVE=OFF, GGML_CUDA_NCCL=OFF and BUILD_SHARED_LIBS=OFF; runtime layer is docker.io/library/ubuntu@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8 with libgomp1, curl and ca-certificates; built and published as 973517be-66 by .github/workflows/images.yml (run 46469160639, job 142026086873)",
+  "behavior: finds the language model, diffusion transformer, text encoder and VAE in the folder given as --models, loads each only while a song needs it and frees it after; the image carries no model weights, they arrive by the engine's read-only /models mount",
+  "acceptance (2026-12-01): serves ACE-Step 1.5 Turbo on a Razer Blade 18 (RTX 5090 Laptop 24 GB, 128 GB RAM) with a read-only root (touch /ro-test fails with Read-only file system), tmpfs at /tmp, all capabilities dropped (CapEff 0), NoNewPrivs 1, and only the NVIDIA GPU through CDI; renders a 60 s song in 11.3 s and a 180 s song in 15.4 s with 6.9 GiB peak VRAM",
+  "acceptance (2026-12-01): outbound connections from the container fail (curl https://1.1.1.1 fails immediately with exit 7)",
+  "acceptance (2026-12-01): rejects requests without the key or with a wrong key (401) and serves them with it (200) on /health and /props; the web page at / requires the key too (401)",
+  "acceptance (2026-12-01): stops on SIGTERM in 0.95 s with exit code 0 (Result=success, ExecMainStatus=0)",
+]

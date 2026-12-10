@@ -1,25 +1,68 @@
 # DeepSeek-V4.1-Flash-1017 across two DGX Sparks (tensor parallel, TP=2) on TensorFold's native Zig engine, for
 # omarchy-local-ai's paired-Spark runtime. One image serves both ranks.
 #
-# What is in it, each pinned:
-# - BertholomusAI's TensorFold fork, branch deepseek-v41-zig at TF_REF, with every patch in zig/patches of
-#   MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks at RECIPE_REF, built for sm_121. It gives
-#   tensorfold-native (rank 0, the API) and tf-dsv41-lanes (rank 1).
-# - The same fork's deepseek-v41-zig-tp4 branch at INPUTS_REF with the recipe's zig/patches-inputs, of which only tf-dsv41-rank-cache
-#   (a rank's weight file from the checkpoint, no GPU) and the token-map, RoPE and image-bias scripts are kept.
-# - BertholomusAI's kernel kit (kit/ of deepseek-v4.1-tensorfold-tp2-2xgb10 at KIT_REF) in /opt/tensorfold/kit; the
-#   RoPE tables and image routing bias it lacks are made from the checkpoint by /opt/omarchy/prepare.
-# - The recipe's chat template, which the checkpoint does not ship as Jinja.
+# Built with CUDA 13.3's nvcc and Zig 0.17.0, then unpacked onto debian:trixie-slim with only what the ranks and
+# /opt/omarchy/prepare need:
+# - tensorfold-native (rank 0), tf-dsv41-lanes (rank 1), tf-dsv41-rank-cache, the kernel kit, and the chat template.
+# - libcublas.so.13, libcublasLt.so.13 and libnccl.so.2 (pinned by SHA-256 from NVIDIA's debian13/sbsa packages) plus rdma-core.
+# - Python 3 with CPU-only PyTorch and tokenizers (for prepare's make_rope.py and make_token_map.py, no GPU needed).
 #
-# It builds on NVIDIA's PyTorch container: its CUDA toolchain compiles the kernels, its NCCL, cuBLAS and libibverbs are
-# what the engine loads, and its Python runs the kit scripts. No GPU is needed to build.
-#
-#   podman build -t tensorfold-dsv41 images/tensorfold-dsv41     (on an aarch64 machine; about 10 minutes on a Spark)
+#   podman build --format docker -t tensorfold-dsv41 images/tensorfold-dsv41   (on an aarch64 machine)
 
-# nvcr.io/nvidia/pytorch:26.07-py3 for arm64
-ARG BASE_IMAGE=nvcr.io/nvidia/pytorch@sha256:7531d90bcbe0e43e1f7363029c7e145ce90eebeb494a7b4695fdba0329d7c3c3
-FROM ${BASE_IMAGE}
-RUN python3 -m pip install --no-cache-dir safetensors
+ARG DEBIAN=docker.io/library/debian:trixie-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4
+# nvidia/cuda:13.3.1-devel-ubuntu24.04 for arm64
+ARG CUDA_DEVEL=docker.io/nvidia/cuda@sha256:afc92f9727f96346f2912934f11e5a43aa0581aca4a826bd5c8fd4ab6b152bcc
+
+FROM ${DEBIAN} AS cublas
+ARG CUBLAS_DEB=libcublas-13-4_13.8.0.4-1_arm64.deb
+ARG CUBLAS_SHA256=f4ae349c93e30bee37e2a667f5c98336ccb3bfae27c90b6a4b1228b5141f44aa
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/* && \
+    curl -fsSLo "/tmp/${CUBLAS_DEB}" "https://developer.download.nvidia.com/compute/cuda/repos/debian13/sbsa/${CUBLAS_DEB}" && \
+    echo "${CUBLAS_SHA256}  /tmp/${CUBLAS_DEB}" | sha256sum -c - && \
+    dpkg-deb -x "/tmp/${CUBLAS_DEB}" /tmp/cublas && \
+    mkdir -p /opt/cuda/lib && \
+    cp -a /tmp/cublas/usr/local/cuda-*/targets/*/lib/libcublas.so.13* \
+          /tmp/cublas/usr/local/cuda-*/targets/*/lib/libcublasLt.so.13* /opt/cuda/lib/ && \
+    cp /tmp/cublas/usr/share/doc/libcublas-13-4/copyright /opt/cuda/NVIDIA-CUDA-EULA.txt && \
+    rm -rf "/tmp/${CUBLAS_DEB}" /tmp/cublas
+
+FROM ${DEBIAN} AS nccl
+ARG NCCL_DEB=libnccl2_2.30.7-1+cuda13.3_arm64.deb
+ARG NCCL_SHA256=4b7d0e71ecacbdc9fa7a153dd7b7a03eba65b3a8f5e6b79e199faed4d27af3e1
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/* && \
+    curl -fsSLo "/tmp/${NCCL_DEB}" "https://developer.download.nvidia.com/compute/cuda/repos/debian13/sbsa/${NCCL_DEB}" && \
+    echo "${NCCL_SHA256}  /tmp/${NCCL_DEB}" | sha256sum -c - && \
+    dpkg-deb -x "/tmp/${NCCL_DEB}" /tmp/nccl && \
+    mkdir -p /opt/nccl/lib && \
+    cp -a /tmp/nccl/usr/lib/*/libnccl.so.2* /opt/nccl/lib/ && \
+    cp /tmp/nccl/usr/share/doc/libnccl2/copyright /opt/nccl/NCCL-LICENSE.txt && \
+    rm -rf "/tmp/${NCCL_DEB}" /tmp/nccl
+
+# Python dependencies for /opt/omarchy/prepare (make_rope.py uses CPU-only torch + numpy; make_token_map.py uses tokenizers).
+FROM ${DEBIAN} AS pydeps
+COPY requirements.lock /tmp/requirements.lock
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates python3 python3-venv && \
+    rm -rf /var/lib/apt/lists/* && \
+    python3 -m venv /opt/venv && \
+    /opt/venv/bin/pip install --no-cache-dir --no-deps --require-hashes \
+      --extra-index-url https://download.pytorch.org/whl/cpu -r /tmp/requirements.lock && \
+    rm -rf /tmp/requirements.lock \
+           /opt/venv/lib/python*/site-packages/torch/include \
+           /opt/venv/lib/python*/site-packages/torch/share \
+           /opt/venv/lib/python*/site-packages/torch/test \
+           /opt/venv/lib/python*/site-packages/pip* && \
+    find /opt/venv -type d -name __pycache__ -exec rm -rf {} +
+
+FROM ${CUDA_DEVEL} AS build
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl git xz-utils && \
+    rm -rf /var/lib/apt/lists/*
 
 ARG ZIG_VERSION=0.17.0
 ARG ZIG_SHA256=9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8
@@ -45,7 +88,7 @@ RUN git init -q /recipe && cd /recipe && git remote add origin "${RECIPE_REPO}" 
     git fetch -q --depth 1 origin "${RECIPE_REF}" && git checkout -q --detach FETCH_HEAD && \
     test "$(git rev-parse HEAD)" = "${RECIPE_REF}"
 
-# The serving engine.
+# The serving engine: keep only tensorfold-native and tf-dsv41-lanes, stripped of debug symbols.
 ARG TF_REPO=https://github.com/bertholomus/TensorFold.git
 ARG TF_REF=fbbc97132cd004237d9887b8d3185896efaedc5c
 RUN git init -q /tensorfold && cd /tensorfold && git remote add origin "${TF_REPO}" && \
@@ -54,12 +97,14 @@ RUN git init -q /tensorfold && cd /tensorfold && git remote add origin "${TF_REP
 RUN cd /tensorfold && \
     for p in /recipe/zig/patches/*.patch; do echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; done
 RUN cd /tensorfold && /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm=${SM} -Dcpu=${ZIG_CPU} -Doptimize=ReleaseFast \
-      --prefix /opt/tensorfold -j"$(nproc)" install native && \
-    test -x /opt/tensorfold/native/bin/tensorfold-native && test -x /opt/tensorfold/bin/tf-dsv41-lanes && \
+      --prefix /opt/tf-out -j"$(nproc)" install native && \
+    install -D -m 0755 /opt/tf-out/native/bin/tensorfold-native /opt/tensorfold/native/bin/tensorfold-native && \
+    install -D -m 0755 /opt/tf-out/bin/tf-dsv41-lanes /opt/tensorfold/bin/tf-dsv41-lanes && \
+    strip --strip-debug /opt/tensorfold/native/bin/tensorfold-native /opt/tensorfold/bin/tf-dsv41-lanes && \
     mkdir -p /opt/tensorfold/share/doc/tensorfold && \
     for f in LICENSE NOTICE ATTRIBUTION.md THIRD_PARTY_NOTICES.md LICENSES; do \
       if [ -e "$f" ]; then cp -a "$f" /opt/tensorfold/share/doc/tensorfold/ || exit 1; fi; done && \
-    rm -rf /tensorfold /root/.cache/zig
+    rm -rf /tensorfold /opt/tf-out /root/.cache/zig
 
 # The inputs' tools.
 ARG INPUTS_REF=59402086381a42c74d53053443224eec2790b4c5
@@ -70,7 +115,8 @@ RUN cd /tf-inputs && \
     for p in /recipe/zig/patches-inputs/*.patch; do echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; done
 RUN cd /tf-inputs && /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm=${SM} -Dcpu=${ZIG_CPU} -Doptimize=ReleaseFast \
       --prefix /opt/inputs -j"$(nproc)" install && \
-    cp /opt/inputs/bin/tf-dsv41-rank-cache /opt/tensorfold/bin/ && \
+    install -D -m 0755 /opt/inputs/bin/tf-dsv41-rank-cache /opt/tensorfold/bin/tf-dsv41-rank-cache && \
+    strip --strip-debug /opt/tensorfold/bin/tf-dsv41-rank-cache && \
     mkdir -p /opt/tensorfold/tools/inputs && \
     cp tools/dsv41-zig/inputs/make_token_map.py tools/dsv41-zig/kit/make_rope.py tools/dsv41-zig/kit/make_bias_vl.py \
        /opt/tensorfold/tools/inputs/ && \
@@ -88,12 +134,30 @@ RUN git init -q /kit && cd /kit && git remote add origin "${KIT_REPO}" && \
 
 RUN install -D -m 0644 /recipe/model/chat_template.jinja /opt/omarchy/chat_template.jinja && \
     cp /recipe/LICENSE /opt/tensorfold/share/doc/tensorfold/LICENSE-recipe && rm -rf /recipe
+
+FROM ${DEBIAN}
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl libstdc++6 libgomp1 libibverbs1 ibverbs-providers rdma-core python3 && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=pydeps /opt/venv /opt/venv
+COPY --from=build /opt/tensorfold /opt/tensorfold
+COPY --from=build /opt/omarchy/chat_template.jinja /opt/omarchy/chat_template.jinja
+COPY --from=cublas /opt/cuda/lib /opt/cuda/lib
+COPY --from=cublas /opt/cuda/NVIDIA-CUDA-EULA.txt /opt/tensorfold/share/doc/tensorfold/NVIDIA-CUDA-EULA-cuBLAS.txt
+COPY --from=nccl /opt/nccl/lib /opt/cuda/nccl
+COPY --from=nccl /opt/nccl/NCCL-LICENSE.txt /opt/tensorfold/share/doc/tensorfold/NCCL-LICENSE.txt
 COPY --chmod=755 scripts/prepare /opt/omarchy/prepare
-ARG TF_REF
-ARG INPUTS_REF
-ARG KIT_REF
-ARG RECIPE_REF
-LABEL org.omarchy.tf.ref=${TF_REF} org.omarchy.tf.inputs=${INPUTS_REF} org.omarchy.tf.kit=${KIT_REF} org.omarchy.tf.recipe=${RECIPE_REF}
-ENV PATH=/opt/tensorfold/native/bin:/opt/tensorfold/bin:${PATH} \
+ARG TF_REF=fbbc97132cd004237d9887b8d3185896efaedc5c
+ARG INPUTS_REF=59402086381a42c74d53053443224eec2790b4c5
+ARG KIT_REF=abe07c7d509a0199cc7fec15263be2aa52ac652f
+ARG RECIPE_REF=c7f2b85100f0a7b099c92a4e21825e30d93c9c51
+LABEL org.omarchy.tf.ref=${TF_REF} org.omarchy.tf.inputs=${INPUTS_REF} org.omarchy.tf.kit=${KIT_REF} org.omarchy.tf.recipe=${RECIPE_REF} \
+      org.opencontainers.image.source="https://github.com/omacom/omarchy-local-ai" \
+      org.opencontainers.image.licenses="Apache-2.0 AND MIT AND BSD-3-Clause AND BSD-2-Clause AND LicenseRef-NVIDIA-CUDA-EULA"
+ENV PATH=/opt/venv/bin:/opt/tensorfold/native/bin:/opt/tensorfold/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LD_LIBRARY_PATH=/opt/cuda/lib:/opt/cuda/nccl \
     HOME=/tmp XDG_CACHE_HOME=/tmp/.cache TENSORFOLD_NO_UPDATE_CHECK=1 HF_HUB_OFFLINE=1
+RUN python3 -c "import torch, numpy, tokenizers; assert torch.ones(2, dtype=torch.uint8).numpy().tobytes() == b'\x01\x01'" && \
+    for b in tensorfold-native tf-dsv41-lanes tf-dsv41-rank-cache; do command -v "$b" >/dev/null || exit 1; done && \
+    test -f /opt/cuda/lib/libcublas.so.13 && test -f /opt/cuda/lib/libcublasLt.so.13 && test -f /opt/cuda/nccl/libnccl.so.2
 WORKDIR /tmp

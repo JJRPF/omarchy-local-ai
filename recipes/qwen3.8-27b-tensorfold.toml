@@ -2,23 +2,19 @@ name = "Qwen3.8 27B"
 runtime = "tensorfold"
 vendor = "qwen"
 architecture = "dense"
+# No longer offered: Qwen4 35B-A3B replaces it, decoding a 32K prompt about 1.25 times as fast and reading it about
+# 1.4 times as fast. Kept so an existing setup keeps working.
+retired = true
 # Screenshots and photos through the checkpoint's Qwen-VL tower, which --vision loads.
 input = ["text", "image"]
 
 [[hardware]]
 gpu = "nvidia-gb10"
-ram_class = 128
-measured = "measurements/qwen3.8-27b-tensorfold-gb10-128.toml"
+measured = "measurements/qwen3.8-27b-tensorfold-gb10.toml"
 
 [[hardware]]
 gpu = "nvidia-n1x"
-ram_class = 128
-measured = "measurements/qwen3.8-27b-tensorfold-n1x-128.toml"
-
-[[hardware]]
-gpu = "nvidia-n1x"
-ram_class = 64
-measured = "measurements/qwen3.8-27b-tensorfold-n1x-64.toml"
+measured = "measurements/qwen3.8-27b-tensorfold-n1x.toml"
 
 # TensorFold's MLX affine 4-bit, group-64 export. The server loads the directory.
 [[artifacts]]

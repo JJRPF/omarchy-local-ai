@@ -1,6 +1,6 @@
 # TensorFold (Apache-2.0) with Mia's AI Lab Bolt backend (MIT) for Nemotron 3.5 Bolt on NVIDIA's
 # GB10-class GPUs, built from images/tensorfold-nemotron-bolt (omacom/tensorfold-nemotron-bolt at 578415f) on
-# TensorFold eea9dc9 and nvcr.io/nvidia/pytorch:26.07-py3. Configured by `tensorfold-native serve`
+# TensorFold eea9dc9 and unpacked onto debian:trixie-slim. Configured by `tensorfold-native serve`
 # arguments, with the model directory bare and the key in TENSORFOLD_API_KEY.
 # libbolt reads the drafter's directory from BOLT_DRAFT; its other BOLT_* switches keep their defaults.
 # Published by Omacom from omacom/tensorfold-nemotron-bolt, whose Bolt uploads the checkpoint
@@ -8,13 +8,13 @@
 # take the N1x's load from 45 seconds to 27 minutes. That fix is offered upstream. It also counts the
 # host's reclaimable memory as free when a sequence grows, which CUDA reports as used on these GPUs:
 # without it a 64 GB machine refused every request past 4,096 tokens once the page cache had filled.
-image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-nemotron-bolt@sha256:cae70d9ade0dd6f762d86b1fe5cb84e8a66cbb881d886a96b76bf89e81f3bc3a"
+image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-nemotron-bolt@sha256:fe185cdeb4fd0acf3075692620d57637dbeee153defb03dba0d0b1cac34e2cde"
 tier = "third-party"
-review = "reviews/tensorfold-bolt-cae70d9ade0d.toml"
+review = "reviews/tensorfold-bolt-fe185cdeb4fd.toml"
 port = 8888
 command = ["tensorfold-native", "serve", "--host", "0.0.0.0", "--port", "8888", "--no-update-check", "--snapshot-dir", "none"]
-health = { probe = ["python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8888/health', timeout=4)"] }
-run = { devices = ["cdi-nvidia"], memlock = "unlimited" }
+health = { probe = ["curl", "-fsS", "--max-time", "4", "http://127.0.0.1:8888/health"] }
+run = { devices = ["cdi-nvidia"], memlock = "unlimited", tmpfs = "/tmp" }
 # Its CUDA kernels are built for the GB10's sm_121 (the N1x shares its class).
 gpus = ["nvidia-gb10"]
 reserved = ["--host", "--port", "--api-key", "--api-key-file", "--snapshot-dir", "--learn-dir", "--record", "--dashboard", "--metrics-open", "TENSORFOLD_API_KEY", "HF_HUB_OFFLINE", "HF_TOKEN"]

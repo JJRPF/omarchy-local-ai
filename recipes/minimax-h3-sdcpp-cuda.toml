@@ -14,8 +14,7 @@ download_gib = 41.47
 
 [[hardware]]
 gpu = "nvidia-n1x"
-ram_class = 128
-measured = "measurements/minimax-h3-sdcpp-cuda-n1x-128.toml"
+measured = "measurements/minimax-h3-sdcpp-cuda-n1x.toml"
 
 [[artifacts]]
 repo = "Comfy-Org/MiniMax-H3"
@@ -34,7 +33,7 @@ license = "other: minimax-h3-community-license-agreement"
 files = ["text_encoders/p-h3-image_text_encoder_int8_convrot.safetensors"]
 text_encoder = "text_encoders/p-h3-image_text_encoder_int8_convrot.safetensors"
 
-# Measured: 44.6 GiB of GPU memory at its peak, making a 2.3 s 864x480 clip in 55 s.
+# Measured: 44.6 GiB of GPU memory at its peak, making a 2.3 s 864x480 clip in 57 s.
 [[variant]]
 peak_ram_gib = 46
 peak_gpu_gib = 46

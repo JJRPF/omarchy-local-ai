@@ -11,13 +11,27 @@ download_gib = 8.3
 
 [[hardware]]
 gpu = "amd-strix-halo"
-ram_class = 64
-measured = "measurements/flux2-klein-4b-sdcpp-strix-halo-64.toml"
+measured = "measurements/flux2-klein-4b-sdcpp-strix-halo.toml"
 
 [[hardware]]
-gpu = "amd-strix-halo"
-ram_class = 192
-measured = "measurements/flux2-klein-4b-sdcpp-strix-halo-192.toml"
+gpu = "intel-arc-b390"
+measured = "measurements/flux2-klein-4b-sdcpp-arc-b390.toml"
+
+[[hardware]]
+gpu = "intel-arc-140v"
+measured = "measurements/flux2-klein-4b-sdcpp-arc-140v.toml"
+
+[[hardware]]
+gpu = "amd-strix-point"
+measured = "measurements/flux2-klein-4b-sdcpp-strix-point.toml"
+
+[[hardware]]
+gpu = "amd-gfx1200"
+measured = "measurements/flux2-klein-4b-sdcpp-rx9060xt.toml"
+
+[[hardware]]
+gpu = "intel-arc-b580"
+measured = "measurements/flux2-klein-4b-sdcpp-arc-b580.toml"
 
 [[artifacts]]
 repo = "leejet/FLUX.2-klein-4B-GGUF"
@@ -40,10 +54,18 @@ license = "apache-2.0"
 files = ["split_files/vae/flux2-vae.safetensors"]
 vae = "split_files/vae/flux2-vae.safetensors"
 
-# Measured: 9.7 GiB of GPU memory at its peak, generating at 1024x1024.
+# Measured: 8.1-11.6 GiB of GPU memory at its peak (8.1 on Strix Point, 9.7 on Strix Halo, 11.6 on Arc B390), generating at 1024x1024.
 [[variant]]
-peak_ram_gib = 11
-peak_gpu_gib = 11
+peak_ram_gib = 12
+peak_gpu_gib = 12
 
+# On a discrete card the weights sit in its VRAM, not RAM: 8.1 GiB of VRAM at its peak on an RX 9060 XT,
+# 7.2 s an image (8.4 GiB and 9.2 s on an Arc B580).
+[[variant]]
+peak_ram_gib = 4
+peak_gpu_gib = 10
+
+# The VAE decodes in 512-pixel tiles: on an Arc B390 a whole 1024x1024 image takes 16 s, as its
+# buffer can't be pinned, and tiles 6 s, with no seam to see.
 [server]
-args = ["--cfg-scale", "1.0", "--steps", "4", "--sampling-method", "euler"]
+args = ["--cfg-scale", "1.0", "--steps", "4", "--sampling-method", "euler", "--vae-tiling", "--vae-tile-size", "512"]
